@@ -1,0 +1,975 @@
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <algorithm>
+#include <bcrypt.h>
+#include <cfgmgr32.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <cstdint>
+#include <cstdio>
+#include <cwctype>
+#include <devguid.h>
+#include <ntddscsi.h>
+#include <setupapi.h>
+#include <shlobj.h>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+#include <winhttp.h>
+#include <winioctl.h>
+#pragma comment(lib, "setupapi")
+using namespace std;
+struct Error : runtime_error {
+  using runtime_error::runtime_error;
+};
+struct Handle {
+  HANDLE h = INVALID_HANDLE_VALUE;
+  Handle() = default;
+  explicit Handle(HANDLE x) : h(x) {}
+  ~Handle() {
+    if (h != INVALID_HANDLE_VALUE && h)
+      CloseHandle(h);
+  }
+  Handle(const Handle &) = delete;
+  Handle &operator=(const Handle &) = delete;
+  Handle(Handle &&x) noexcept : h(x.h) { x.h = INVALID_HANDLE_VALUE; }
+  Handle &operator=(Handle &&x) noexcept {
+    if (this != &x) {
+      if (h != INVALID_HANDLE_VALUE && h)
+        CloseHandle(h);
+      h = x.h;
+      x.h = INVALID_HANDLE_VALUE;
+    }
+    return *this;
+  }
+  operator HANDLE() const { return h; }
+  bool ok() const { return h != INVALID_HANDLE_VALUE && h; }
+};
+static wstring widen(const string &s) { return wstring(s.begin(), s.end()); }
+static string narrow(const wstring &s) { return string(s.begin(), s.end()); }
+static string winerr(const char *s) {
+  return string(s) + " (Windows error " + to_string(GetLastError()) + ")";
+}
+static void check(bool ok, const char *msg) {
+  if (!ok)
+    throw Error(winerr(msg));
+}
+static vector<unsigned char> readfile(const wstring &p,
+                                      size_t limit = 65000000) {
+  Handle f(CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                       OPEN_EXISTING, 0, nullptr));
+  check(f.ok(), "Cannot open file");
+  LARGE_INTEGER n;
+  check(GetFileSizeEx(f, &n) && n.QuadPart >= 0 &&
+            (uint64_t)n.QuadPart <= limit,
+        "Invalid file size");
+  vector<unsigned char> b((size_t)n.QuadPart);
+  DWORD got = 0;
+  check(ReadFile(f, b.data(), (DWORD)b.size(), &got, nullptr) &&
+            got == b.size(),
+        "Cannot read file");
+  return b;
+}
+static void writefile(const wstring &p, const vector<unsigned char> &b) {
+  Handle f(CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, nullptr));
+  check(f.ok(), "Cannot create file");
+  DWORD n = 0;
+  check(WriteFile(f, b.data(), (DWORD)b.size(), &n, nullptr) && n == b.size(),
+        "Cannot write file");
+  check(FlushFileBuffers(f), "Cannot flush file");
+}
+static string sha256(const vector<unsigned char> &b) {
+  BCRYPT_ALG_HANDLE a = nullptr;
+  BCRYPT_HASH_HANDLE h = nullptr;
+  DWORD n = 0, objn = 0;
+  vector<unsigned char> out(32);
+  if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+    throw Error("SHA-256 unavailable");
+  if (BCryptGetProperty(a, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objn, sizeof(objn),
+                        &n, 0) < 0) {
+    BCryptCloseAlgorithmProvider(a, 0);
+    throw Error("SHA-256 setup failed");
+  }
+  vector<unsigned char> obj(objn);
+  bool ok = BCryptCreateHash(a, &h, obj.data(), objn, nullptr, 0, 0) >= 0 &&
+            BCryptHashData(h, (PUCHAR)b.data(), (ULONG)b.size(), 0) >= 0 &&
+            BCryptFinishHash(h, out.data(), 32, 0) >= 0;
+  if (h)
+    BCryptDestroyHash(h);
+  BCryptCloseAlgorithmProvider(a, 0);
+  if (!ok)
+    throw Error("SHA-256 failed");
+  char hex[65];
+  for (int i = 0; i < 32; i++)
+    sprintf(hex + i * 2, "%02x", out[i]);
+  return hex;
+}
+struct Firmware {
+  const char *version;
+  size_t size;
+  const char *digest;
+  size_t installer_size;
+  const char *installer_digest;
+};
+static const Firmware FW[] = {
+    {"1.51", 14619660,
+     "d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b",
+     59408384,
+     "222b4850c5c39f50f2e3c6dc198306b47ec246540efbbbefaf978e5fa8198212"},
+    {"1.30", 14242828,
+     "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9",
+     49221632,
+     "4104d0e736eab8a80bbe2e3ca867aff9e59de1d7d7b361a7642b182b0cc7cd8c"}};
+static bool valid(const vector<unsigned char> &b, size_t size,
+                  const char *digest) {
+  return b.size() == size && sha256(b) == digest;
+}
+static wstring tempname() {
+  wchar_t dir[MAX_PATH], p[MAX_PATH];
+  check(GetTempPathW(MAX_PATH, dir) > 0 && GetTempFileNameW(dir, L"dm5", 0, p),
+        "Cannot create temporary file");
+  return p;
+}
+struct Temp {
+  wstring p = tempname();
+  ~Temp() { DeleteFileW(p.c_str()); }
+};
+static vector<unsigned char> resource(const wstring &p, int id) {
+  HMODULE m =
+      LoadLibraryExW(p.c_str(), nullptr,
+                     LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+  check(m != nullptr, "Cannot inspect installer resources");
+  HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(id), L"BIN");
+  if (!r) {
+    FreeLibrary(m);
+    throw Error("Installer resource missing");
+  }
+  DWORD n = SizeofResource(m, r);
+  HGLOBAL h = LoadResource(m, r);
+  auto data = (unsigned char *)LockResource(h);
+  if (!data || !n) {
+    FreeLibrary(m);
+    throw Error("Cannot read installer resource");
+  }
+  vector<unsigned char> b(data, data + n);
+  FreeLibrary(m);
+  return b;
+}
+static vector<unsigned char> extract(const vector<unsigned char> &source,
+                                     const Firmware &f) {
+  if (valid(source, f.size, f.digest))
+    return source;
+  if (!valid(source, f.installer_size, f.installer_digest))
+    throw Error(
+        "File does not match the selected firmware or its original installer");
+  Temp outer, inner;
+  writefile(outer.p, source);
+  auto stage = resource(outer.p, 148);
+  writefile(inner.p, stage);
+  auto image = resource(inner.p, 251);
+  if (!valid(image, f.size, f.digest))
+    throw Error("Extracted firmware failed SHA-256 verification");
+  return image;
+}
+static vector<unsigned char> download() {
+  HINTERNET s =
+      WinHttpOpen(L"DM5 Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!s)
+    throw Error("Cannot initialize download");
+  HINTERNET c =
+      WinHttpConnect(s, L"web.archive.org", INTERNET_DEFAULT_HTTPS_PORT, 0);
+  HINTERNET r = c ? WinHttpOpenRequest(
+                        c, L"GET",
+                        L"/web/20210323204504id_/https://cs.olympus-imaging.jp/"
+                        L"en/support/imsg/npls/download/software/dm5/files/"
+                        L"DM4_5_FWUPDATE_V151.exe",
+                        nullptr, WINHTTP_NO_REFERER,
+                        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                  : nullptr;
+  vector<unsigned char> b;
+  bool ok = r &&
+            WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(r, nullptr);
+  DWORD status = 0, sz = sizeof(status);
+  if (ok)
+    ok = WinHttpQueryHeaders(
+             r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+             WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
+             WINHTTP_NO_HEADER_INDEX) &&
+         status == 200;
+  while (ok) {
+    DWORD available = 0;
+    if (!WinHttpQueryDataAvailable(r, &available)) {
+      ok = false;
+      break;
+    }
+    if (!available)
+      break;
+    if (b.size() + available > FW[0].installer_size) {
+      ok = false;
+      break;
+    }
+    size_t old = b.size();
+    b.resize(old + available);
+    DWORD got = 0;
+    if (!WinHttpReadData(r, b.data() + old, available, &got)) {
+      ok = false;
+      break;
+    }
+    b.resize(old + got);
+    if (!got) {
+      ok = false;
+      break;
+    }
+  }
+  if (r)
+    WinHttpCloseHandle(r);
+  if (c)
+    WinHttpCloseHandle(c);
+  WinHttpCloseHandle(s);
+  if (!ok)
+    throw Error(
+        "Download failed or Internet Archive returned an unexpected response");
+  return b;
+}
+static wstring cachepath(const Firmware &f) {
+  PWSTR p = nullptr;
+  check(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)),
+        "Cannot find local application data");
+  wstring d = p;
+  CoTaskMemFree(p);
+  d += L"\\DM5Updater";
+  if (!CreateDirectoryW(d.c_str(), nullptr) &&
+      GetLastError() != ERROR_ALREADY_EXISTS)
+    throw Error(winerr("Cannot create cache"));
+  return d + L"\\firmware-" + widen(f.version) + L".bin";
+}
+static vector<unsigned char> firmware(const Firmware &f,
+                                      const wstring &source) {
+  wstring p = cachepath(f);
+  if (source.empty()) {
+    try {
+      auto b = readfile(p);
+      if (valid(b, f.size, f.digest))
+        return b;
+    } catch (...) {
+    }
+    if (string(f.version) != "1.51")
+      throw Error("Select a 1.30 installer or firmware image");
+  }
+  auto b = extract(source.empty() ? download() : readfile(source), f);
+  wstring tmp = p + L".tmp";
+  writefile(tmp, b);
+  check(MoveFileExW(tmp.c_str(), p.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
+        "Cannot save firmware cache");
+  return b;
+}
+struct Volume {
+  wstring root, usb;
+  DWORD disk;
+  long long start;
+  DWORD block;
+  string firmware_version;
+};
+static wstring upper(wstring s) {
+  transform(s.begin(), s.end(), s.begin(),
+            [](wchar_t c) { return (wchar_t)towupper(c); });
+  return s;
+}
+struct RecorderDisk {
+  DWORD number;
+  wstring usb;
+  wstring instance;
+};
+static vector<RecorderDisk> recorder_disks() {
+  vector<RecorderDisk> disks;
+  HDEVINFO info =
+      SetupDiGetClassDevsW(&GUID_DEVINTERFACE_DISK, nullptr, nullptr,
+                           DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+  if (info == INVALID_HANDLE_VALUE)
+    return disks;
+  for (DWORD i = 0;; i++) {
+    SP_DEVICE_INTERFACE_DATA di = {sizeof(di)};
+    if (!SetupDiEnumDeviceInterfaces(info, nullptr, &GUID_DEVINTERFACE_DISK, i,
+                                     &di))
+      break;
+    DWORD need = 0;
+    SetupDiGetDeviceInterfaceDetailW(info, &di, nullptr, 0, &need, nullptr);
+    if (need < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W))
+      continue;
+    vector<BYTE> mem(need);
+    auto detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)mem.data();
+    detail->cbSize = sizeof(*detail);
+    SP_DEVINFO_DATA dev = {sizeof(dev)};
+    if (!SetupDiGetDeviceInterfaceDetailW(info, &di, detail, need, nullptr,
+                                          &dev))
+      continue;
+    Handle h(CreateFileW(detail->DevicePath, 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_EXISTING, 0, nullptr));
+    STORAGE_DEVICE_NUMBER dn = {};
+    DWORD got = 0;
+    if (!h.ok() ||
+        !DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &dn,
+                         sizeof(dn), &got, nullptr))
+      continue;
+    wchar_t instance[1024];
+    if (CM_Get_Device_IDW(dev.DevInst, instance, 1024, 0) != CR_SUCCESS)
+      continue;
+    DEVINST node = dev.DevInst;
+    for (int depth = 0; depth < 12; depth++) {
+      wchar_t id[1024];
+      if (CM_Get_Device_IDW(node, id, 1024, 0) == CR_SUCCESS) {
+        wstring u = upper(id);
+        if (u.find(L"USB\\VID_07B4&PID_0240") != wstring::npos ||
+            u.find(L"USB\\VID_07B4&PID_0241") != wstring::npos) {
+          disks.push_back({dn.DeviceNumber, u, upper(instance)});
+          break;
+        }
+      }
+      DEVINST parent;
+      if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS)
+        break;
+      node = parent;
+    }
+  }
+  SetupDiDestroyDeviceInfoList(info);
+  return disks;
+}
+static wstring usb_for_disk(DWORD disk) {
+  for (const auto &candidate : recorder_disks())
+    if (candidate.number == disk)
+      return candidate.usb;
+  return {};
+}
+static bool same_recorder_disk(const RecorderDisk &before,
+                               const RecorderDisk &after) {
+  // The storage instance identifies the recorder and LUN. Windows may assign
+  // a different physical disk number or USB product ID after re-enumeration.
+  return !before.instance.empty() && before.instance == after.instance;
+}
+static vector<Volume> volumes() {
+  vector<Volume> out;
+  DWORD mask = GetLogicalDrives();
+  for (int i = 0; i < 26; i++) {
+    if (!(mask & (1u << i)))
+      continue;
+    wstring root;
+    root += (wchar_t)(L'A' + i);
+    root += L":\\";
+    wchar_t fs[32] = {};
+    if (!GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr,
+                               nullptr, fs, 32))
+      continue;
+    wstring type = upper(fs);
+    if (type != L"FAT" && type != L"FAT32")
+      continue;
+    wstring name = L"\\\\.\\" + root.substr(0, 2);
+    Handle h(CreateFileW(name.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING, 0, nullptr));
+    if (!h.ok())
+      continue;
+    VOLUME_DISK_EXTENTS ext = {};
+    DWORD got = 0;
+    if (!DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0,
+                         &ext, sizeof(ext), &got, nullptr) ||
+        ext.NumberOfDiskExtents != 1)
+      continue;
+    auto d = ext.Extents[0].DiskNumber;
+    wstring usb = usb_for_disk(d);
+    if (usb.empty())
+      continue;
+    wstring disk = L"\\\\.\\PhysicalDrive" + to_wstring(d);
+    Handle dh(CreateFileW(disk.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          nullptr, OPEN_EXISTING, 0, nullptr));
+    DISK_GEOMETRY geo = {};
+    if (!dh.ok() ||
+        !DeviceIoControl(dh, IOCTL_DISK_GET_DRIVE_GEOMETRY, nullptr, 0, &geo,
+                         sizeof(geo), &got, nullptr) ||
+        !geo.BytesPerSector)
+      continue;
+    out.push_back({root, usb, d, ext.Extents[0].StartingOffset.QuadPart,
+                   geo.BytesPerSector});
+  }
+  sort(out.begin(), out.end(),
+       [](const Volume &a, const Volume &b) { return a.start < b.start; });
+  return out;
+}
+struct Packet {
+  SCSI_PASS_THROUGH s;
+  ULONG pad;
+  UCHAR sense[64];
+  UCHAR data[65536];
+};
+struct Reply {
+  bool io;
+  DWORD error;
+  UCHAR status;
+  vector<unsigned char> data, sense;
+};
+static Reply scsi(HANDLE h, vector<unsigned char> cdb, DWORD length,
+                  DWORD timeout = 2) {
+  if (length > 65536)
+    throw Error("Unsupported block size");
+  Packet p = {};
+  p.s.Length = sizeof(SCSI_PASS_THROUGH);
+  p.s.CdbLength = (UCHAR)cdb.size();
+  p.s.SenseInfoLength = sizeof(p.sense);
+  p.s.DataIn = length ? SCSI_IOCTL_DATA_IN : SCSI_IOCTL_DATA_UNSPECIFIED;
+  p.s.DataTransferLength = length;
+  p.s.TimeOutValue = timeout;
+  p.s.DataBufferOffset = offsetof(Packet, data);
+  p.s.SenseInfoOffset = offsetof(Packet, sense);
+  copy(cdb.begin(), cdb.end(), p.s.Cdb);
+  DWORD got = 0;
+  bool ok = DeviceIoControl(h, IOCTL_SCSI_PASS_THROUGH, &p, sizeof(p), &p,
+                            sizeof(p), &got, nullptr);
+  DWORD e = ok ? 0 : GetLastError();
+  DWORD n = min<DWORD>(p.s.DataTransferLength, length);
+  return {ok, e, p.s.ScsiStatus, vector<unsigned char>(p.data, p.data + n),
+          vector<unsigned char>(p.sense, p.sense + sizeof(p.sense))};
+}
+static Reply good(HANDLE h, vector<unsigned char> c, DWORD size,
+                  size_t minimum = 0) {
+  auto r = scsi(h, c, size);
+  if (!r.io || r.status || r.data.size() < minimum)
+    throw Error("SCSI command failed, rejected, or returned a short response");
+  return r;
+}
+static int sensekey(const Reply &r) {
+  if (!r.io || r.status != 2 || r.sense.size() < 14)
+    return -1;
+  int code = r.sense[0] & 127;
+  if (code == 0x70 && r.sense[7] >= 6)
+    return r.sense[2] & 15;
+  if (code == 0x72)
+    return r.sense[1] & 15;
+  return -1;
+}
+static bool invalid_field(const Reply &r) {
+  int code = r.sense[0] & 127;
+  return sensekey(r) == 5 &&
+         ((code == 0x70 && r.sense[12] == 0x24 && r.sense[13] == 0) ||
+          (code == 0x72 && r.sense[2] == 0x24 && r.sense[3] == 0));
+}
+static Handle diskhandle(DWORD d) {
+  wstring p = L"\\\\.\\PhysicalDrive" + to_wstring(d);
+  Handle h(CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                       OPEN_EXISTING, 0, nullptr));
+  check(h.ok(), "Cannot open recorder disk (administrator access required)");
+  return h;
+}
+static void identify(HANDLE h) {
+  auto a = good(h, {0x12, 0, 0, 0, 0xff, 0}, 256, 15);
+  if (string(a.data.begin() + 8, a.data.begin() + 15) != "OLYMPUS")
+    throw Error("Unexpected SCSI vendor");
+  auto b = good(h, {0xe0, 0x0b, 0, 4, 0, 0}, 256, 4);
+  if (b.data[0] || b.data[1] || b.data[2] || b.data[3] != 0x15)
+    throw Error("Device is not a DM-5");
+}
+static string parse_firmware_version(const vector<unsigned char> &data) {
+  const string text(data.begin(), data.end());
+  const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  size_t marker = text.find("Ver ");
+  if (marker == string::npos)
+    return {};
+  const size_t start = marker + 4;
+  size_t end = start;
+  while (end < text.size() && digit(text[end]))
+    ++end;
+  if (end == start || end == text.size() || text[end] != '.')
+    return {};
+  const size_t fraction = ++end;
+  while (end < text.size() && digit(text[end]))
+    ++end;
+  if (end == fraction)
+    return {};
+  // The recorder can report versions such as 1.510 for a release named 1.51.
+  while (end - fraction > 2 && text[end - 1] == '0')
+    --end;
+  return text.substr(start, end - start);
+}
+static string recorder_version(HANDLE recorder) {
+  return parse_firmware_version(
+      good(recorder, {0xe0, 2, 0, 0x12, 0, 0}, 256, 18).data);
+}
+static vector<Volume> discover(bool read_version = false) {
+  auto all = volumes();
+  vector<Volume> valid;
+  for (auto &v : all)
+    try {
+      auto h = diskhandle(v.disk);
+      identify(h);
+      if (read_version) {
+        try {
+          v.firmware_version = recorder_version(h);
+        } catch (const Error &) {
+          // A failed version query does not invalidate the recorder identity.
+        }
+      }
+      valid.push_back(v);
+    } catch (...) {
+    }
+  return valid;
+}
+static vector<unsigned char> readcdb(const Volume &v) {
+  if (v.start < 0 || v.start % v.block)
+    throw Error("Invalid partition offset");
+  uint64_t lba = (uint64_t)v.start / v.block;
+  if (lba <= 0xffffffff) {
+    return {0x28,
+            8,
+            (unsigned char)(lba >> 24),
+            (unsigned char)(lba >> 16),
+            (unsigned char)(lba >> 8),
+            (unsigned char)lba,
+            0,
+            0,
+            1,
+            0};
+  }
+  vector<unsigned char> c(16);
+  c[0] = 0x88;
+  c[1] = 8;
+  for (int i = 0; i < 8; i++)
+    c[2 + i] = (unsigned char)(lba >> (56 - 8 * i));
+  c[13] = 1;
+  return c;
+}
+static HWND window, versionBox, deviceBox, statusBox, sourceBox, updateButton,
+    refreshButton, browseButton;
+static vector<Volume> devices;
+static wstring selectedSource;
+static const UINT WM_STATUS = WM_APP + 1, WM_DONE = WM_APP + 2;
+static void status(const wstring &s) {
+  PostMessageW(window, WM_STATUS, 0, (LPARAM) new wstring(s));
+}
+static void stage(const Volume &v, const vector<unsigned char> &b) {
+  wstring a = v.root + L"System", d = a + L"\\Update";
+  if (!CreateDirectoryW(a.c_str(), nullptr) &&
+      GetLastError() != ERROR_ALREADY_EXISTS)
+    throw Error(winerr("Cannot create System directory"));
+  if (!CreateDirectoryW(d.c_str(), nullptr) &&
+      GetLastError() != ERROR_ALREADY_EXISTS)
+    throw Error(winerr("Cannot create Update directory"));
+  for (const auto &dir : {a, d}) {
+    DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+      throw Error("Recorder update directory is invalid or a reparse point");
+  }
+  wstring tmp = d + L"\\dm5-updater.tmp", dest = d + L"\\t2020_firm.bin";
+  writefile(tmp, b);
+  if (sha256(readfile(tmp)) != sha256(b)) {
+    DeleteFileW(tmp.c_str());
+    throw Error("Firmware copy verification failed");
+  }
+  check(MoveFileExW(tmp.c_str(), dest.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
+        "Cannot publish firmware");
+}
+static vector<Handle> lock_recorder_volumes(const wstring &usb) {
+  vector<Handle> locks;
+  wchar_t name[MAX_PATH];
+  HANDLE enumeration = FindFirstVolumeW(name, MAX_PATH);
+  check(enumeration != INVALID_HANDLE_VALUE, "Cannot enumerate volumes");
+  try {
+    do {
+      wstring path = name;
+      if (!path.empty() && path.back() == L'\\')
+        path.pop_back();
+      Handle volume(CreateFileW(path.c_str(), 0,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, 0, nullptr));
+      if (!volume.ok())
+        continue;
+      VOLUME_DISK_EXTENTS ext = {};
+      DWORD n = 0;
+      if (!DeviceIoControl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                           nullptr, 0, &ext, sizeof(ext), &n, nullptr))
+        continue;
+      if (ext.NumberOfDiskExtents != 1 ||
+          usb_for_disk(ext.Extents[0].DiskNumber) != usb)
+        continue;
+      volume = Handle(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_EXISTING, 0, nullptr));
+      check(volume.ok(), "Cannot open recorder volume for dismount");
+      check(FlushFileBuffers(volume), "Cannot flush recorder volume");
+      check(
+          DeviceIoControl(volume, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &n,
+                          nullptr),
+          "Cannot lock recorder volume; close files and applications using it");
+      check(DeviceIoControl(volume, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr,
+                            0, &n, nullptr),
+            "Cannot dismount recorder volume");
+      locks.push_back(move(volume));
+    } while (FindNextVolumeW(enumeration, name, MAX_PATH));
+    if (GetLastError() != ERROR_NO_MORE_FILES)
+      throw Error(winerr("Cannot enumerate recorder volumes"));
+    FindVolumeClose(enumeration);
+  } catch (...) {
+    FindVolumeClose(enumeration);
+    throw;
+  }
+  if (locks.empty())
+    throw Error("Recorder volume disappeared before dismount");
+  return locks;
+}
+static void update(Volume v, Firmware f, wstring source) {
+  Handle mutex(CreateMutexW(nullptr, FALSE, L"Global\\DM5FirmwareUpdater"));
+  check(mutex.ok(), "Cannot create updater lock");
+  DWORD wait = WaitForSingleObject(mutex, 0);
+  if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+    throw Error("Another DM-5 update is already running");
+  status(L"Preparing and verifying firmware...");
+  auto image = firmware(f, source);
+  status(L"Checking recorder...");
+  auto found_before = discover();
+  bool matches = false;
+  for (const auto &x : found_before)
+    if (x.usb == v.usb && x.disk == v.disk && x.root == v.root &&
+        x.start == v.start)
+      matches = true;
+  if (!matches)
+    throw Error(
+        "Selected recorder changed or disappeared. Refresh and try again.");
+  auto h = diskhandle(v.disk);
+  identify(h);
+  wstring disk_instance;
+  for (const auto &disk : recorder_disks())
+    if (disk.number == v.disk && disk.usb == v.usb)
+      disk_instance = disk.instance;
+  if (disk_instance.empty())
+    throw Error("Cannot identify the recorder's storage instance");
+  const RecorderDisk selected_disk{v.disk, v.usb, disk_instance};
+  good(h, {0xe0, 2, 0, 0x12, 0, 0}, 256, 18);
+  good(h, {0xe0, 0, 0, 8, 0, 0}, 256, 8);
+  auto pre = good(h, {0xe0, 1, 8, 0, 0, 0}, 256, 3);
+  if (pre.data[2] == 3)
+    good(h, {0xe2, 2, 0, 0, 0, 0}, 0);
+  status(L"Copying and verifying firmware on the recorder...");
+  stage(v, image);
+  auto c = readcdb(v);
+  auto base = scsi(h, c, v.block);
+  if (invalid_field(base)) {
+    c[1] = 0;
+    base = scsi(h, c, v.block);
+  }
+  if (!base.io || base.status || base.data.size() != v.block)
+    throw Error("Baseline disk read failed");
+  auto locks = lock_recorder_volumes(v.usb);
+  Sleep(2400);
+  status(L"Preparing recorder for firmware update...");
+  good(h, {0xe4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 256);
+  bool ready = false;
+  for (int i = 0; i < 3; i++) {
+    auto r = scsi(h, c, v.block);
+    if (sensekey(r) == 2) {
+      ready = true;
+      break;
+    }
+    if (!r.io || r.status || r.data.size() != v.block)
+      throw Error("Ambiguous recorder readiness after preparation");
+  }
+  if (!ready)
+    throw Error("Recorder volume remained readable after preparation");
+  Sleep(2000);
+  status(L"Starting firmware update. Do not disconnect the recorder...");
+  auto result = scsi(h, {0xe4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 300);
+  if (!result.io)
+    throw Error("Update command completion is uncertain. Check the recorder "
+                "before trying again.");
+  if (result.status)
+    throw Error("Recorder rejected the update command. Check the recorder "
+                "before trying again.");
+  locks.clear();
+  h = Handle();
+  status(L"Waiting up to five minutes for the recorder to return...");
+  ULONGLONG until = GetTickCount64() + 300000;
+  while (GetTickCount64() < until) {
+    Sleep(2000);
+    const auto disks = recorder_disks();
+    const auto found = find_if(disks.begin(), disks.end(), [&](const auto &disk) {
+      return same_recorder_disk(selected_disk, disk);
+    });
+    if (found == disks.end())
+      continue;
+    string installed;
+    try {
+      auto nh = diskhandle(found->number);
+      identify(nh);
+      // The same block returned NOT READY after prepare. Require it to be
+      // readable again, even if Windows never exposed a gap in enumeration.
+      auto block = scsi(nh, c, v.block);
+      if (!block.io || block.status || block.data.size() != v.block)
+        continue;
+      installed = recorder_version(nh);
+    } catch (const Error &) {
+      continue;
+    }
+    if (installed.empty())
+      continue;
+    if (installed != f.version)
+      throw Error("Recorder returned with firmware " + installed +
+                  ". Check it before retrying.");
+    return;
+  }
+  throw Error("Recorder did not return and report the selected version within "
+              "five minutes. Check it before retrying.");
+}
+static void enable(bool yes) {
+  EnableWindow(updateButton, yes);
+  EnableWindow(refreshButton, yes);
+  EnableWindow(browseButton, yes);
+  EnableWindow(deviceBox, yes);
+  EnableWindow(versionBox, yes);
+  if (!yes) {
+    SetFocus(statusBox);
+  } else if (GetFocus() == statusBox) {
+    SetFocus(updateButton);
+  }
+}
+static LRESULT CALLBACK status_edit_proc(HWND edit, UINT message, WPARAM key,
+                                         LPARAM detail, UINT_PTR, DWORD_PTR) {
+  if (message == WM_GETDLGCODE) {
+    LRESULT code = DefSubclassProc(edit, message, key, detail);
+    // A multiline edit must give Tab to the dialog manager. Keep its native
+    // behavior for selection, reading and all other edit keys.
+    const auto *input = reinterpret_cast<const MSG *>(detail);
+    if ((!input && key == 0) || key == VK_TAB ||
+        (input && input->wParam == VK_TAB))
+      return code & ~(DLGC_WANTTAB | DLGC_WANTMESSAGE);
+    return code;
+  }
+  // Also handle Tab if it reaches the edit directly rather than the dialog.
+  if (message == WM_KEYDOWN && key == VK_TAB) {
+    HWND next = GetNextDlgTabItem(GetParent(edit), edit,
+                                  (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    if (next && next != edit)
+      SetFocus(next);
+    return 0;
+  }
+  if (message == WM_CHAR && key == L'\t')
+    return 0;
+  return DefSubclassProc(edit, message, key, detail);
+}
+static void refresh(bool show_status = true) {
+  auto previous = SendMessageW(deviceBox, CB_GETCURSEL, 0, 0);
+  wstring selected_usb;
+  if (previous >= 0 && static_cast<size_t>(previous) < devices.size())
+    selected_usb = devices[previous].usb;
+  devices = discover(true);
+  SendMessageW(deviceBox, CB_RESETCONTENT, 0, 0);
+  vector<Volume> unique;
+  for (auto &v : devices) {
+    auto existing = find_if(unique.begin(), unique.end(), [&](const Volume &x) {
+      return x.usb == v.usb;
+    });
+    if (existing == unique.end())
+      unique.push_back(v);
+    else if (existing->firmware_version.empty())
+      existing->firmware_version = v.firmware_version;
+  }
+  devices = unique;
+  size_t selection = 0;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    const auto &v = devices[i];
+    if (v.usb == selected_usb)
+      selection = i;
+    wstring text = L"Olympus DM-5 (" + v.root + L") - firmware " +
+                   (v.firmware_version.empty() ? L"unknown"
+                                               : widen(v.firmware_version));
+    SendMessageW(deviceBox, CB_ADDSTRING, 0, (LPARAM)text.c_str());
+  }
+  if (!devices.empty()) {
+    SendMessageW(deviceBox, CB_SETCURSEL, selection, 0);
+    if (show_status)
+      SetWindowTextW(statusBox, L"Recorder found. Select a firmware version.");
+  } else if (show_status)
+    SetWindowTextW(
+        statusBox,
+        L"No DM-5 found. Connect it in USB storage mode and select Refresh.");
+}
+static HWND control(const wchar_t *cls, const wchar_t *txt, DWORD style, int x,
+                    int y, int w, int h, int id) {
+  return CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
+                         window, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr),
+                         nullptr);
+}
+static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+  case WM_CREATE: {
+    window = hwnd;
+    control(L"STATIC", L"Recorder:", 0, 20, 20, 160, 22, 0);
+    deviceBox =
+        control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                20, 44, 450, 180, 101);
+    refreshButton =
+        control(L"BUTTON", L"&Refresh", WS_TABSTOP, 480, 43, 100, 27, 102);
+    control(L"STATIC", L"Firmware version:", 0, 20, 82, 180, 22, 0);
+    versionBox = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 20,
+                         106, 250, 100, 103);
+    SendMessageW(versionBox, CB_ADDSTRING, 0,
+                 (LPARAM)L"1.51 (download automatically)");
+    SendMessageW(versionBox, CB_ADDSTRING, 0,
+                 (LPARAM)L"1.30 (local file or cache)");
+    SendMessageW(versionBox, CB_SETCURSEL, 0, 0);
+    control(L"STATIC", L"Optional local installer or firmware:", 0, 20, 144,
+            300, 22, 0);
+    sourceBox = control(L"EDIT", L"",
+                        WS_BORDER | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP,
+                        20, 168, 450, 25, 104);
+    browseButton =
+        control(L"BUTTON", L"&Browse...", WS_TABSTOP, 480, 167, 100, 27, 105);
+    updateButton =
+        control(L"BUTTON", L"&Update firmware", BS_DEFPUSHBUTTON | WS_TABSTOP,
+                20, 210, 180, 32, 106);
+    control(L"STATIC", L"Status:", 0, 20, 260, 100, 20, 0);
+    statusBox = control(L"EDIT", L"",
+                        WS_BORDER | ES_MULTILINE | ES_READONLY | WS_TABSTOP |
+                            WS_VSCROLL | ES_AUTOVSCROLL,
+                        20, 284, 560, 100, 107);
+    if (!statusBox || !SetWindowSubclass(statusBox, status_edit_proc, 1, 0))
+      return -1;
+    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    for (HWND child = GetWindow(hwnd, GW_CHILD); child;
+         child = GetWindow(child, GW_HWNDNEXT))
+      SendMessageW(child, WM_SETFONT, (WPARAM)font, TRUE);
+    refresh();
+    return 0;
+  }
+  case WM_COMMAND:
+    switch (LOWORD(wp)) {
+    case 102:
+      refresh();
+      break;
+    case 105: {
+      wchar_t file[32768] = {};
+      OPENFILENAMEW of = {sizeof(of)};
+      of.hwndOwner = hwnd;
+      of.lpstrFilter = L"Firmware or installer\0*.bin;*.exe\0All files\0*.*\0";
+      of.lpstrFile = file;
+      of.nMaxFile = 32768;
+      of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+      if (GetOpenFileNameW(&of)) {
+        selectedSource = file;
+        SetWindowTextW(sourceBox, file);
+      }
+      break;
+    }
+    case 103:
+      if (HIWORD(wp) == CBN_SELCHANGE) {
+        selectedSource.clear();
+        SetWindowTextW(sourceBox, L"");
+      }
+      break;
+    case 106: {
+      int idx = (int)SendMessageW(deviceBox, CB_GETCURSEL, 0, 0),
+          fw = (int)SendMessageW(versionBox, CB_GETCURSEL, 0, 0);
+      if (idx < 0 || idx >= (int)devices.size()) {
+        MessageBoxW(hwnd, L"Select a connected DM-5 recorder.", L"DM-5 Updater",
+                    MB_OK | MB_ICONINFORMATION);
+        break;
+      }
+      wstring prompt = L"Install firmware " + widen(FW[fw].version) +
+                       L" on the selected recorder? Keep the recorder "
+                       L"connected and powered throughout the update.";
+      if (MessageBoxW(hwnd, prompt.c_str(), L"Confirm firmware update",
+                      MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        break;
+      auto v = devices[idx];
+      auto f = FW[fw];
+      auto source = selectedSource;
+      enable(false);
+      thread([v, f, source]() {
+        try {
+          update(v, f, source);
+          // The version string belongs to the static firmware catalog.
+          PostMessageW(window, WM_DONE, 0, reinterpret_cast<LPARAM>(f.version));
+        } catch (const exception &e) {
+          status(L"Update stopped: " + widen(e.what()));
+          PostMessageW(window, WM_DONE, 0, 0);
+        }
+      }).detach();
+      break;
+    }
+    }
+    return 0;
+  case WM_STATUS: {
+    auto p = (wstring *)lp;
+    SetWindowTextW(statusBox, p->c_str());
+    delete p;
+    return 0;
+  }
+  case WM_DONE:
+    if (lp) {
+      const auto *version = reinterpret_cast<const char *>(lp);
+      const wstring message = L"Your recorder is running firmware " +
+                              widen(version) + L".";
+      HMODULE controls = LoadLibraryW(L"comctl32.dll");
+      auto show_dialog = controls ? reinterpret_cast<decltype(&TaskDialog)>(
+                                        GetProcAddress(controls, "TaskDialog"))
+                                  : nullptr;
+      const HRESULT shown = show_dialog ? show_dialog(
+          hwnd, nullptr, L"Olympus DM-5 Firmware Updater",
+          L"Firmware update complete", message.c_str(), TDCBF_CLOSE_BUTTON,
+          TD_INFORMATION_ICON, nullptr) : E_NOTIMPL;
+      if (controls)
+        FreeLibrary(controls);
+      if (FAILED(shown))
+        MessageBoxW(hwnd, message.c_str(), L"Firmware update complete",
+                    MB_OK | MB_ICONINFORMATION);
+      DestroyWindow(hwnd);
+      return 0;
+    }
+    refresh(false);
+    enable(true);
+    return 0;
+  case WM_CLOSE:
+    if (!IsWindowEnabled(updateButton)) {
+      MessageBoxW(hwnd, L"An update is in progress. Wait until it finishes.",
+                  L"DM-5 Updater", MB_OK | MB_ICONINFORMATION);
+      return 0;
+    }
+    DestroyWindow(hwnd);
+    return 0;
+  case WM_DESTROY:
+    PostQuitMessage(0);
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
+  WNDCLASSW wc = {};
+  wc.lpfnWndProc = proc;
+  wc.hInstance = instance;
+  wc.lpszClassName = L"DM5Updater";
+  wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+  wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+  RegisterClassW(&wc);
+  HWND h = CreateWindowExW(
+      WS_EX_CONTROLPARENT, wc.lpszClassName, L"Olympus DM-5 Firmware Updater",
+      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT,
+      CW_USEDEFAULT, 620, 445, nullptr, nullptr, instance, nullptr);
+  if (!h)
+    return 1;
+  ShowWindow(h, show);
+  SetFocus(deviceBox);
+  UpdateWindow(h);
+  MSG m;
+  while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+    if (!IsDialogMessageW(h, &m)) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
+  }
+  return 0;
+}

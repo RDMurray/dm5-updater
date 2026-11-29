@@ -1,0 +1,8 @@
+/agent-trees/
+/goals/
+build/
+/dm5-analysis/DM3_5_FWUPDATE_V130.exe
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

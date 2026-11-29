@@ -1,0 +1,50 @@
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build standalone executable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S windows-updater -B windows-updater/build/msvc -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=OFF
+          cmake --build windows-updater/build/msvc --config Release --parallel
+
+      - name: Publish latest Windows build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $main = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+          if ($main -ne $env:GITHUB_SHA) {
+            Write-Output 'A newer commit is on main. Skipping this build.'
+            exit 0
+          }
+
+          $exe = 'windows-updater/build/msvc/Release/DM5Updater.exe'
+          $tags = gh release list --json tagName --jq '.[].tagName'
+          if ($tags -contains 'latest') {
+            gh release upload latest $exe --clobber
+            gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/latest" --method PATCH -f "sha=$env:GITHUB_SHA" -F force=true --silent
+          } else {
+            gh release create latest $exe --target $env:GITHUB_SHA --latest --title 'Latest Windows build' --notes 'Standalone 64-bit Windows executable. Download and run DM5Updater.exe.'
+          }

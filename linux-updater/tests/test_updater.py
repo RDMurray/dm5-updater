@@ -504,6 +504,46 @@ class UpdaterTests(unittest.TestCase):
                 self.assertIn("completion uncertain", result[2])
                 self.assertEqual(self.scsi_commands().count(START), 1)
 
+    def _make_custom_image(self, size=0x4000, stage1_b3=0xEB, sdram_vec=b"\x18\xf0\x9f\xe5"):
+        buf = bytearray(size)
+        buf[0:4] = bytes([0x77, 0x00, 0x00, stage1_b3])
+        if size >= 0x1004:
+            buf[0x1000:0x1004] = sdram_vec
+        path = self.linux.base / f"custom_{size}_{stage1_b3}.bin"
+        path.write_bytes(buf)
+        return path
+
+    def test_custom_image_rejected_without_flag(self):
+        self.linux.attach()
+        custom = self._make_custom_image()
+        self.assert_failed_before_start(self.update(custom), "SHA-256")
+        self.assertEqual(self.events, [])
+
+    def test_custom_image_accepted_with_flag(self):
+        mount = self.linux.attach("DM5", pid="0241")
+        custom = self._make_custom_image(size=0x10000)
+        result = self.update(custom, "--allow-custom-image")
+        self.assertEqual(result[0], 0, result)
+        self.assertIn("WARNING: using custom unverified firmware image", result[2])
+        self.assertIn("accepted E4 03 for firmware custom", result[1])
+        self.assertEqual((mount / "System/Update/t2020_firm.bin").read_bytes(), custom.read_bytes())
+
+    def test_custom_image_oversized_or_bad_headers_rejected(self):
+        self.linux.attach()
+        bad_stage1 = self._make_custom_image(stage1_b3=0x00)
+        self.assert_failed_before_start(
+            self.update(bad_stage1, "--allow-custom-image"), "ARM Stage-1 branch"
+        )
+        bad_sdram = self._make_custom_image(sdram_vec=b"\x00\x00\x00\x00")
+        self.assert_failed_before_start(
+            self.update(bad_sdram, "--allow-custom-image"), "ARM SDRAM reset vector"
+        )
+        too_small = self.linux.base / "small.bin"
+        too_small.write_bytes(b"\x77\x00\x00\xeb" + b"\x00" * 512)
+        self.assert_failed_before_start(
+            self.update(too_small, "--allow-custom-image"), "Partition 1 capacity"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

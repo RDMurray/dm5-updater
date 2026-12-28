@@ -137,13 +137,16 @@ typedef struct DM5State {
     uint32_t uart0_mcr;
     uint32_t uart0_fcr;
 
-    /* GIO (0xC0050000, 4 banks x 32 pins) + DM-5 Keypad/Switches/LEDs */
+    /* GIO (0xC0050000, 4 banks x 32 pins) + CHG (0xC0140000) + DM-5 Keypad/Switches/LEDs */
     uint32_t gio_dir[4];
     uint32_t gio_out[4];
     uint32_t gio_in[4];
     uint32_t gio_irq_en[4];
     uint32_t gio_irq_sts[4];
+    uint32_t chg_pinsel[8];  /* 0xC0140200..0xC014021C (2 bits per GIO pin, 00=GPIO) */
+    uint32_t chg_pull[16];   /* 0xC0140300..0xC014033C (4 bits per GIO pin, bit2=IE) */
     uint32_t key_mask;       /* logical DM-5 button bitmask */
+    uint32_t boot_key_mask;  /* initial keys held from reset (-append bootkey=...) */
     uint32_t key_release_pending;
     int64_t key_down_ns[12];
     QEMUTimer *key_release_timer;
@@ -287,6 +290,7 @@ typedef struct DM5State {
 
     /* Boot options */
     uint32_t entry_pc;
+    bool boot_sram;
     bool trace_mmio;
     bool trace_mmio_stderr;
 
@@ -1160,19 +1164,37 @@ static uint64_t dm5_apb_read(void *opaque, hwaddr offset, unsigned size)
             } else if (roff == 0x0C) {
                 val = (s->gio_out[bank] >> 16) & 0xFFFFU;
             } else if (roff == 0x10) {
-                /* Compute live GIO_I including 4x3 keypad matrix (rows 86,108,109,85 -> cols 7,3,2) */
+                /* Compute live GIO_I including 4x3 keypad matrix (rows 86,108,109,85 -> cols 7,3,2)
+                 * Enforces EM1-D512 CHG_PINSEL (0xC0140200..21C == 00) and CHG_PULL input-enable
+                 * (0xC0140300 nibble bit 2) so Stage-1 and OS code must configure pinmux accurately. */
                 val = s->gio_in[bank];
                 if (bank == 0) {
+                    static const uint8_t row_pin[4]  = { 86, 108, 109, 85 };
                     static const uint8_t row_bank[4] = { 2, 3, 3, 2 };
                     static const uint8_t row_bit[4]  = { 22, 12, 13, 21 };
                     static const uint8_t col_bit[3]  = { 7, 3, 2 };
-                    /* Default column pull-ups HIGH (1) */
-                    val |= (1U << 7) | (1U << 3) | (1U << 2);
+                    uint32_t col_active_mask = 0;
+                    for (int c = 0; c < 3; c++) {
+                        uint8_t cp = col_bit[c];
+                        bool col_gpio = (((s->chg_pinsel[0] >> (cp * 2)) & 3U) == 0U);
+                        bool col_pull_ie = (((s->chg_pull[0] >> (cp * 4)) & 0x4U) != 0U);
+                        if (col_gpio && col_pull_ie) {
+                            col_active_mask |= (1U << cp);
+                            val |= (1U << cp);  /* Pull-up HIGH when properly muxed */
+                        } else {
+                            val &= ~(1U << cp); /* Unmuxed / input buffer disabled reads 0 */
+                        }
+                    }
                     for (int r = 0; r < 4; r++) {
-                        bool row_low = ((s->gio_out[row_bank[r]] & (1U << row_bit[r])) == 0);
+                        uint8_t rp = row_pin[r];
+                        bool row_gpio = (((s->chg_pinsel[rp / 16] >> ((rp % 16) * 2)) & 3U) == 0U);
+                        bool row_out_en = ((s->gio_dir[row_bank[r]] & (1U << row_bit[r])) != 0U);
+                        bool row_low = row_gpio && row_out_en &&
+                                       ((s->gio_out[row_bank[r]] & (1U << row_bit[r])) == 0U);
                         if (row_low) {
                             for (int c = 0; c < 3; c++) {
-                                if (s->key_mask & (1U << (r * 3 + c))) {
+                                if ((col_active_mask & (1U << col_bit[c])) &&
+                                    (s->key_mask & (1U << (r * 3 + c)))) {
                                     val &= ~(1U << col_bit[c]);
                                 }
                             }
@@ -1215,11 +1237,15 @@ static uint64_t dm5_apb_read(void *opaque, hwaddr offset, unsigned size)
         /* SMU DSP power domain status: bit 1 mirrors bit 0 of 0xC0110264 */
         val = (s->smu_0264 & 1U) ? 0x2U : 0x0U;
     } else if (addr == 0xC00A2020U) {
-        /* Boot storage controller ready bit 1 */
+        /* Boot MEMC/storage controller ready bit 1 */
         val = GPOINTER_TO_UINT(g_hash_table_lookup(s->reg_store, GUINT_TO_POINTER(addr))) | 0x2U;
-    } else if (addr == 0xC00A1010U) {
-        /* Boot storage secondary controller ready bits 0x300 */
+    } else if (addr == 0xC00A2010U || addr == 0xC00A1010U) {
+        /* Boot MEMC/storage controller ready bits 0x300 (polled at 0xA0000B50) */
         val = GPOINTER_TO_UINT(g_hash_table_lookup(s->reg_store, GUINT_TO_POINTER(addr))) | 0x300U;
+    } else if (addr >= 0xC0140200U && addr < 0xC0140220U) {
+        val = s->chg_pinsel[(addr - 0xC0140200U) >> 2];
+    } else if (addr >= 0xC0140300U && addr < 0xC0140340U) {
+        val = s->chg_pull[(addr - 0xC0140300U) >> 2];
     } else {
         val = GPOINTER_TO_UINT(g_hash_table_lookup(s->reg_store, GUINT_TO_POINTER(addr)));
     }
@@ -1323,6 +1349,10 @@ static void dm5_apb_write(void *opaque, hwaddr offset, uint64_t value, unsigned 
         /* SMU DSP reset deasserted (FUN_301c5ab6(0)): deliver 3 boot-ready IPC phases */
         s->dsp_boot_remaining = 3;
         timer_mod(s->dsp_boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5000000LL);
+    } else if (addr >= 0xC0140200U && addr < 0xC0140220U) {
+        s->chg_pinsel[(addr - 0xC0140200U) >> 2] = val;
+    } else if (addr >= 0xC0140300U && addr < 0xC0140340U) {
+        s->chg_pull[(addr - 0xC0140300U) >> 2] = val;
     } else if (addr >= 0xC0101000U && addr < 0xC0102000U) {
         /* Backlight / PWM / LEDC */
         s->backlight_pwm = val & 0xFF;
@@ -1421,7 +1451,9 @@ static void dm5_sdhi_exec_cmd(DM5State *s, int ch, uint16_t cmd_reg)
     uint32_t arg = ((uint32_t)s->sdhi[ch].arg1 << 16) | s->sdhi[ch].arg0;
     bool has_data = (cmd_reg & 0x0800U) != 0;
     bool is_read = (cmd_reg & 0x1000U) != 0;
-    bool is_app = s->sdhi[ch].app_cmd || ((cmd_reg & 0x0040U) != 0);
+    /* Note: Stage-1 boot_load_sdram_image sends MMC SWITCH CMD6 as 0x0546 (arg=0x03B90100) */
+    bool is_mmc_switch = (cmd == 6U) && ((arg >> 24) == 0x03U);
+    bool is_app = s->sdhi[ch].app_cmd || (((cmd_reg & 0x0040U) != 0) && !is_mmc_switch);
 
     s->sdhi[ch].cmd = cmd_reg;
     s->sdhi[ch].app_cmd = false;
@@ -1579,7 +1611,7 @@ static uint32_t dm5_sdhi_read(DM5State *s, int ch, uint32_t roff)
     case 0x038:
         return s->sdhi[ch].info1 | (s->sdhi[ch].present ? 0x0020U : 0x0000U);
     case 0x03C:
-        return s->sdhi[ch].info2 | 0x2000U; /* SCLKDIVEN = 1 */
+        return s->sdhi[ch].info2 | 0x2080U; /* SCLKDIVEN | DAT0 idle HIGH */
     case 0x040: return s->sdhi[ch].info1_mask;
     case 0x044: return s->sdhi[ch].info2_mask;
     case 0x048: return s->sdhi[ch].clk_ctrl;
@@ -2104,6 +2136,10 @@ static uint64_t dm5_periph50_read(void *opaque, hwaddr offset, unsigned size)
         val = dm5_sdhi_read(s, 0, addr - 0x50050000U);
     } else if (addr >= 0x50090000U && addr < 0x50091000U) {
         val = dm5_sdhi_read(s, 1, addr - 0x50090000U);
+    } else if (addr >= 0xC0140200U && addr < 0xC0140220U) {
+        val = s->chg_pinsel[(addr - 0xC0140200U) >> 2];
+    } else if (addr >= 0xC0140300U && addr < 0xC0140340U) {
+        val = s->chg_pull[(addr - 0xC0140300U) >> 2];
     } else {
         val = GPOINTER_TO_UINT(g_hash_table_lookup(s->reg_store, GUINT_TO_POINTER(addr)));
     }
@@ -2210,6 +2246,10 @@ static uint64_t dm5_hs_read(void *opaque, hwaddr offset, unsigned size)
         val = s->lcd_int_sts;
     } else if (addr == 0x40270068U) {
         val = s->lcd_int_en;
+    } else if (addr >= 0xC0140200U && addr < 0xC0140220U) {
+        val = s->chg_pinsel[(addr - 0xC0140200U) >> 2];
+    } else if (addr >= 0xC0140300U && addr < 0xC0140340U) {
+        val = s->chg_pull[(addr - 0xC0140300U) >> 2];
     } else {
         val = GPOINTER_TO_UINT(g_hash_table_lookup(s->reg_store, GUINT_TO_POINTER(addr)));
     }
@@ -2432,22 +2472,33 @@ static int dm5_key_name_to_bit(const char *name)
         int b = atoi(name + 3);
         return (b >= 0 && b < 12) ? b : -1;
     }
-    /* Olympus DM-5 4x3 GPIO keypad matrix mapping (from FUN_3002ed1c & FUN_301a9ea2) */
+    /* Verified Olympus DM-5 4x3 GPIO keypad matrix mapping (from FUN_3002ed1c,
+     * FUN_301a9ea2, FUN_30207ecc, FUN_3004f8ee):
+     *   bit 0 (GIO 86/7): unused
+     *   bit 1 (GIO 86/3): side VOICE button (ev 0x0D on DM-5)
+     *   bit 2 (GIO 86/2): F3 right soft key (ev 9)
+     *   bit 3 (GIO 108/7): UP (ev 2)
+     *   bit 4 (GIO 108/3): DOWN (ev 3)
+     *   bit 5 (GIO 108/2): RIGHT (ev 5)
+     *   bit 6 (GIO 109/7): LEFT (ev 4)
+     *   bit 7 (GIO 109/3): STOP (ev 10)
+     *   bit 8 (GIO 109/2): OK / SELECT / PLAY (ev 6)
+     *   bit 9 (GIO 85/7): F1 left soft key (ev 7)
+     *   bit 10 (GIO 85/3): F2 middle soft key (ev 8)
+     *   bit 11 (GIO 85/2): REC (ev 11)
+     */
     static const struct { const char *name; int bit; } map[] = {
         { "UP",       3 }, { "VOL_UP",   3 },
         { "DOWN",     4 }, { "VOL_DOWN", 4 },
         { "RIGHT",    5 },
         { "LEFT",     6 },
-        { "OK",       8 }, { "PLAY",     8 },
+        { "OK",       8 }, { "PLAY",     8 }, { "SELECT", 8 },
         { "STOP",     7 },
-        { "REC",      1 },
-        { "MENU",     9 },
-        { "LIST",    10 },
-        { "ERASE",    2 },
-        { "F1",       0 },
-        { "F2",      11 },
-        { "F3",       9 },
-        { "VOICE",    2 },
+        { "REC",     11 },
+        { "F1",       9 }, { "MENU",     9 },
+        { "F2",      10 }, { "LIST",    10 },
+        { "F3",       2 }, { "ERASE",    2 },
+        { "VOICE",    1 },
     };
     for (int i = 0; i < (int)ARRAY_SIZE(map); i++) {
         if (g_ascii_strcasecmp(name, map[i].name) == 0) {
@@ -2724,6 +2775,7 @@ static void dm5_reset(void *opaque)
 
     memset(s->aint_ien, 0, sizeof(s->aint_ien));
     memset(s->aint_raw, 0, sizeof(s->aint_raw));
+    memset(s->gio_dir, 0, sizeof(s->gio_dir));
     s->gio_out[0] = 0xFFFFFFFFU;
     s->gio_out[1] = 0xFFFFFFFFU;
     s->gio_out[2] = 0xFFFFFFFFU;
@@ -2732,6 +2784,23 @@ static void dm5_reset(void *opaque)
     s->gio_in[1] = 0xFFFFFFFFU;
     s->gio_in[2] = 0xFFFFFFFFU;
     s->gio_in[3] = 0xFFFFFFFFU;
+    /* CHG pinmux/pull reset state (Stage-1 boot_configure_bus_controller & OS FUN_3012e81a/a8 program these) */
+    for (int i = 0; i < 8; i++) {
+        s->chg_pinsel[i] = 0x55555555U;
+    }
+    for (int i = 0; i < 16; i++) {
+        s->chg_pull[i] = 0x11111111U;
+    }
+    /* Match EM1-D512 Boot ROM handoff on SDHI1 after reading 4 KB stub (LBA 1..8) */
+    if (s->boot_sram && s->sdhi[1].present) {
+        s->sdhi[1].is_hc = true;
+        s->sdhi[1].arg0 = 8;
+        s->sdhi[1].arg1 = 0;
+        s->sdhi[1].blk_size = 512;
+        s->sdhi[1].info1 = 0;
+        s->sdhi[1].info2 = 0;
+        s->sdhi[1].xfer_active = false;
+    }
     /* Match boot_init_clock_pll (0xa00001e4) SMU PLL registers for SDRAM fast-boot */
     s->smu_0080 = 0x00000101U;
     s->smu_0220 = 0;
@@ -2743,7 +2812,7 @@ static void dm5_reset(void *opaque)
     /* sbprc (SPI0) reg 4 bit 0 = microSD Card Detect (active-low: 1 = no card inserted) */
     g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER((0U << 8) | 4U),
                         GUINT_TO_POINTER(s->sdhi[0].present ? 0x00U : 0x01U));
-    s->key_mask = 0;
+    s->key_mask = s->boot_key_mask;
     s->key_release_pending = 0;
     memset(s->key_down_ns, 0, sizeof(s->key_down_ns));
     if (s->key_release_timer) {
@@ -2872,29 +2941,50 @@ static void olympus_dm5_init(MachineState *machine)
         s->fw_buf = (uint8_t *)buf;
         s->fw_size = (size_t)len;
 
+        /* Optional command-line flags via -append */
+        if (machine->kernel_cmdline) {
+            if (strstr(machine->kernel_cmdline, "boot=sram")) {
+                s->entry_pc = DM5_SRAM_BASE;
+                s->boot_sram = true;
+            }
+            if (strstr(machine->kernel_cmdline, "trace=stderr")) {
+                s->trace_mmio_stderr = true;
+            }
+            const char *bk = strstr(machine->kernel_cmdline, "bootkey=");
+            if (bk) {
+                bk += 8;
+                char tok[32];
+                while (*bk && *bk != ' ') {
+                    size_t n = 0;
+                    while (*bk && *bk != ',' && *bk != ' ' && n < sizeof(tok) - 1) {
+                        tok[n++] = *bk++;
+                    }
+                    tok[n] = '\0';
+                    int bit = dm5_key_name_to_bit(tok);
+                    if (bit >= 0) {
+                        s->boot_key_mask |= (1U << bit);
+                    }
+                    if (*bk == ',') {
+                        bk++;
+                    }
+                }
+            }
+        }
+
         /* First 4 KB (0x0000..0x0FFF) -> SRAM 0xA0000000 */
         size_t sram_len = len < 0x1000 ? len : 0x1000;
         address_space_write(&address_space_memory, DM5_SRAM_BASE,
                             MEMTXATTRS_UNSPECIFIED, s->fw_buf, sram_len);
 
-        /* Remainder (0x1000..) -> SDRAM 0x30000000 */
-        if (len > 0x1000) {
+        /* Remainder (0x1000..) -> SDRAM 0x30000000 ONLY in sdram fast-boot mode.
+         * In boot=sram mode, leave SDRAM zeroed so Stage-1 genuinely loads from eMMC! */
+        if (!s->boot_sram && len > 0x1000) {
             size_t sdram_len = len - 0x1000;
             if (sdram_len > DM5_SDRAM_SIZE) {
                 sdram_len = DM5_SDRAM_SIZE;
             }
             address_space_write(&address_space_memory, DM5_SDRAM_BASE,
                                 MEMTXATTRS_UNSPECIFIED, s->fw_buf + 0x1000, sdram_len);
-        }
-
-        /* Optional command-line flags via -append */
-        if (machine->kernel_cmdline) {
-            if (strstr(machine->kernel_cmdline, "boot=sram")) {
-                s->entry_pc = DM5_SRAM_BASE;
-            }
-            if (strstr(machine->kernel_cmdline, "trace=stderr")) {
-                s->trace_mmio_stderr = true;
-            }
         }
     }
 

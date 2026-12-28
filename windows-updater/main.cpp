@@ -11,8 +11,10 @@
 #include <cstdio>
 #include <cwctype>
 #include <devguid.h>
+#include <memory>
 #include <ntddscsi.h>
 #include <setupapi.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <stdexcept>
 #include <string>
@@ -57,8 +59,9 @@ static void check(bool ok, const char *msg) {
   if (!ok)
     throw Error(winerr(msg));
 }
+static constexpr size_t PART1_MAX_BYTES = 137086ULL * 512ULL;
 static vector<unsigned char> readfile(const wstring &p,
-                                      size_t limit = 65000000) {
+                                      size_t limit = PART1_MAX_BYTES) {
   Handle f(CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                        OPEN_EXISTING, 0, nullptr));
   check(f.ok(), "Cannot open file");
@@ -123,7 +126,23 @@ static const Firmware FW[] = {
     {"1.30", 14242828,
      "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9",
      49221632,
-     "4104d0e736eab8a80bbe2e3ca867aff9e59de1d7d7b361a7642b182b0cc7cd8c"}};
+     "4104d0e736eab8a80bbe2e3ca867aff9e59de1d7d7b361a7642b182b0cc7cd8c"},
+    {"custom", 0, "", 0, ""}};
+static bool is_custom_firmware(const Firmware &f) {
+  return string(f.version) == "custom";
+}
+static void validate_custom_firmware(const vector<unsigned char> &b) {
+  if (b.size() <= 0x1004 || b.size() > PART1_MAX_BYTES)
+    throw Error("Custom firmware size must be between 4,101 and 70,188,032 "
+                "bytes (Partition 1 capacity)");
+  if (b[3] != 0xEB)
+    throw Error("Custom firmware failed sanity check: missing ARM Stage-1 "
+                "branch at offset 0x0");
+  if (b[0x1000] != 0x18 || b[0x1001] != 0xF0 || b[0x1002] != 0x9F ||
+      b[0x1003] != 0xE5)
+    throw Error("Custom firmware failed sanity check: missing ARM SDRAM reset "
+                "vector at offset 0x1000");
+}
 static bool valid(const vector<unsigned char> &b, size_t size,
                   const char *digest) {
   return b.size() == size && sha256(b) == digest;
@@ -252,6 +271,13 @@ static wstring cachepath(const Firmware &f) {
 }
 static vector<unsigned char> firmware(const Firmware &f,
                                       const wstring &source) {
+  if (is_custom_firmware(f)) {
+    if (source.empty())
+      throw Error("Select a custom firmware .bin image");
+    auto b = readfile(source, PART1_MAX_BYTES);
+    validate_custom_firmware(b);
+    return b;
+  }
   wstring p = cachepath(f);
   if (source.empty()) {
     try {
@@ -548,9 +574,23 @@ static HWND window, versionBox, deviceBox, statusBox, sourceBox, updateButton,
     refreshButton, browseButton;
 static vector<Volume> devices;
 static wstring selectedSource;
+static bool cliMode = false;
 static const UINT WM_STATUS = WM_APP + 1, WM_DONE = WM_APP + 2;
+static void write_console_line(DWORD std_handle_id, const string &s) {
+  HANDLE h = GetStdHandle(std_handle_id);
+  if (h == INVALID_HANDLE_VALUE || !h)
+    return;
+  string line = s + "\r\n";
+  DWORD written = 0;
+  WriteFile(h, line.data(), (DWORD)line.size(), &written, nullptr);
+}
 static void status(const wstring &s) {
-  PostMessageW(window, WM_STATUS, 0, (LPARAM) new wstring(s));
+  if (cliMode) {
+    write_console_line(STD_ERROR_HANDLE, "[dm5-updater] " + narrow(s));
+    return;
+  }
+  if (window)
+    PostMessageW(window, WM_STATUS, 0, (LPARAM) new wstring(s));
 }
 static void stage(const Volume &v, const vector<unsigned char> &b) {
   wstring a = v.root + L"System", d = a + L"\\Update";
@@ -623,7 +663,7 @@ static vector<Handle> lock_recorder_volumes(const wstring &usb) {
     throw Error("Recorder volume disappeared before dismount");
   return locks;
 }
-static void update(Volume v, Firmware f, wstring source) {
+static string update(Volume v, Firmware f, wstring source) {
   Handle mutex(CreateMutexW(nullptr, FALSE, L"Global\\DM5FirmwareUpdater"));
   check(mutex.ok(), "Cannot create updater lock");
   DWORD wait = WaitForSingleObject(mutex, 0);
@@ -717,10 +757,10 @@ static void update(Volume v, Firmware f, wstring source) {
     }
     if (installed.empty())
       continue;
-    if (installed != f.version)
+    if (!is_custom_firmware(f) && installed != f.version)
       throw Error("Recorder returned with firmware " + installed +
                   ". Check it before retrying.");
-    return;
+    return installed;
   }
   throw Error("Recorder did not return and report the selected version within "
               "five minutes. Check it before retrying.");
@@ -816,11 +856,13 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         control(L"BUTTON", L"&Refresh", WS_TABSTOP, 480, 43, 100, 27, 102);
     control(L"STATIC", L"Firmware version:", 0, 20, 82, 180, 22, 0);
     versionBox = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 20,
-                         106, 250, 100, 103);
+                         106, 300, 120, 103);
     SendMessageW(versionBox, CB_ADDSTRING, 0,
                  (LPARAM)L"1.51 (download automatically)");
     SendMessageW(versionBox, CB_ADDSTRING, 0,
                  (LPARAM)L"1.30 (local file or cache)");
+    SendMessageW(versionBox, CB_ADDSTRING, 0,
+                 (LPARAM)L"Custom image (advanced)");
     SendMessageW(versionBox, CB_SETCURSEL, 0, 0);
     control(L"STATIC", L"Optional local installer or firmware:", 0, 20, 144,
             300, 22, 0);
@@ -879,9 +921,26 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MB_OK | MB_ICONINFORMATION);
         break;
       }
-      wstring prompt = L"Install firmware " + widen(FW[fw].version) +
-                       L" on the selected recorder? Keep the recorder "
-                       L"connected and powered throughout the update.";
+      if (fw < 0 || fw >= (int)std::size(FW))
+        break;
+      if (is_custom_firmware(FW[fw]) && selectedSource.empty()) {
+        MessageBoxW(hwnd,
+                    L"Select a custom firmware .bin image using Browse first.",
+                    L"DM-5 Updater", MB_OK | MB_ICONINFORMATION);
+        break;
+      }
+      wstring prompt =
+          is_custom_firmware(FW[fw])
+              ? (L"Install CUSTOM unverified firmware image:\n" +
+                 selectedSource +
+                 L"\n\nWARNING: SHA-256 verification is bypassed (only "
+                 L"Partition 1 size and ARM boot headers are checked). A "
+                 L"broken bootloader can brick the recorder.\n\nKeep the "
+                 L"recorder connected and powered throughout the update. "
+                 L"Continue?")
+              : (L"Install firmware " + widen(FW[fw].version) +
+                 L" on the selected recorder? Keep the recorder "
+                 L"connected and powered throughout the update.");
       if (MessageBoxW(hwnd, prompt.c_str(), L"Confirm firmware update",
                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         break;
@@ -891,9 +950,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       enable(false);
       thread([v, f, source]() {
         try {
-          update(v, f, source);
-          // The version string belongs to the static firmware catalog.
-          PostMessageW(window, WM_DONE, 0, reinterpret_cast<LPARAM>(f.version));
+          string installed = update(v, f, source);
+          PostMessageW(window, WM_DONE, 0,
+                       reinterpret_cast<LPARAM>(new string(installed)));
         } catch (const exception &e) {
           status(L"Update stopped: " + widen(e.what()));
           PostMessageW(window, WM_DONE, 0, 0);
@@ -911,9 +970,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
   case WM_DONE:
     if (lp) {
-      const auto *version = reinterpret_cast<const char *>(lp);
+      unique_ptr<string> version(reinterpret_cast<string *>(lp));
       const wstring message = L"Your recorder is running firmware " +
-                              widen(version) + L".";
+                              widen(*version) + L".";
       HMODULE controls = LoadLibraryW(L"comctl32.dll");
       auto show_dialog = controls ? reinterpret_cast<decltype(&TaskDialog)>(
                                         GetProcAddress(controls, "TaskDialog"))
@@ -947,7 +1006,210 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
+struct CliOptions {
+  string command; // "help", "probe", "update"
+  string version; // "", "1.51", "1.30", "custom"
+  wstring firmware_path;
+  wstring drive;
+  bool allow_custom = false;
+  bool json = false;
+  bool yes = false;
+};
+static string json_escape(const string &s) {
+  string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    if (c == '"')
+      out += "\\\"";
+    else if (c == '\\')
+      out += "\\\\";
+    else if (c == '\n')
+      out += "\\n";
+    else if (c == '\r')
+      out += "\\r";
+    else if (c == '\t')
+      out += "\\t";
+    else if (c < 0x20) {
+      char buf[8];
+      sprintf(buf, "\\u%04x", c);
+      out += buf;
+    } else
+      out.push_back((char)c);
+  }
+  return out;
+}
+static CliOptions parse_cli_args(const vector<wstring> &args) {
+  CliOptions opt;
+  for (size_t i = 1; i < args.size(); i++) {
+    const wstring &a = args[i];
+    if (a == L"--help" || a == L"-h" || a == L"help") {
+      opt.command = "help";
+      return opt;
+    } else if (a == L"--probe" || a == L"probe") {
+      opt.command = "probe";
+    } else if (a == L"--update" || a == L"update") {
+      opt.command = "update";
+    } else if (a == L"--json") {
+      opt.json = true;
+    } else if (a == L"--allow-custom-image") {
+      opt.allow_custom = true;
+    } else if (a == L"--yes" || a == L"-y") {
+      opt.yes = true;
+    } else if (a == L"--firmware" && i + 1 < args.size()) {
+      opt.firmware_path = args[++i];
+    } else if (a == L"--version" && i + 1 < args.size()) {
+      opt.version = narrow(args[++i]);
+    } else if (a == L"--drive" && i + 1 < args.size()) {
+      opt.drive = upper(args[++i]);
+      if (opt.drive.size() == 1)
+        opt.drive += L":\\";
+      else if (opt.drive.size() == 2 && opt.drive[1] == L':')
+        opt.drive += L"\\";
+    } else {
+      throw Error("Unknown or incomplete argument: " + narrow(a));
+    }
+  }
+  if (opt.command.empty())
+    throw Error("Specify --probe, --update, or --help");
+  if (opt.command == "update") {
+    if (!opt.version.empty() && opt.version != "1.51" &&
+        opt.version != "1.30" && opt.version != "custom")
+      throw Error("Unsupported --version (expected 1.51, 1.30, or custom)");
+    if (opt.version == "custom" && !opt.allow_custom)
+      throw Error("Flashing a custom image requires --allow-custom-image");
+    if (opt.allow_custom && opt.firmware_path.empty())
+      throw Error("--allow-custom-image requires --firmware <path>");
+  }
+  return opt;
+}
+static const Firmware &resolve_cli_firmware(const CliOptions &opt) {
+  if (opt.version == "1.51")
+    return FW[0];
+  if (opt.version == "1.30")
+    return FW[1];
+  if (opt.version == "custom")
+    return FW[2];
+  if (!opt.firmware_path.empty()) {
+    auto raw = readfile(opt.firmware_path, PART1_MAX_BYTES);
+    for (int i = 0; i < 2; i++) {
+      if (valid(raw, FW[i].size, FW[i].digest) ||
+          valid(raw, FW[i].installer_size, FW[i].installer_digest))
+        return FW[i];
+    }
+    if (opt.allow_custom)
+      return FW[2];
+    throw Error("Firmware size or SHA-256 does not match stock 1.51 or 1.30 "
+                "(pass --allow-custom-image for custom/dual-boot images)");
+  }
+  return FW[0];
+}
+static int run_cli(const vector<wstring> &args) {
+  // Attach to parent console if stdout isn't already redirected to a pipe/file
+  HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (hOut == INVALID_HANDLE_VALUE || !hOut ||
+      GetFileType(hOut) == FILE_TYPE_UNKNOWN) {
+    AttachConsole(ATTACH_PARENT_PROCESS);
+  }
+  cliMode = true;
+  bool want_json = false;
+  for (const auto &a : args)
+    if (a == L"--json")
+      want_json = true;
+  try {
+    CliOptions opt = parse_cli_args(args);
+    if (opt.command == "help") {
+      string usage =
+          "Usage:\n"
+          "  DM5Updater.exe                       Launch GUI\n"
+          "  DM5Updater.exe --probe [--json]      Detect connected Olympus DM-5 recorders\n"
+          "  DM5Updater.exe --update [--version 1.51|1.30|custom] [--firmware FILE]\n"
+          "                          [--allow-custom-image] [--drive X:] [--json]\n";
+      write_console_line(STD_OUTPUT_HANDLE, usage);
+      return 0;
+    }
+    auto found = discover(true);
+    vector<Volume> unique;
+    for (auto &v : found) {
+      auto existing = find_if(unique.begin(), unique.end(),
+                              [&](const Volume &x) { return x.usb == v.usb; });
+      if (existing == unique.end())
+        unique.push_back(v);
+      else if (existing->firmware_version.empty())
+        existing->firmware_version = v.firmware_version;
+    }
+    if (opt.command == "probe") {
+      if (opt.json) {
+        string js = "{\"ok\":true,\"command\":\"probe\",\"devices\":[";
+        for (size_t i = 0; i < unique.size(); i++) {
+          if (i)
+            js += ",";
+          js += "{\"root\":\"" + json_escape(narrow(unique[i].root)) +
+                "\",\"disk\":" + to_string(unique[i].disk) +
+                ",\"usb\":\"" + json_escape(narrow(unique[i].usb)) +
+                "\",\"firmware\":\"" + json_escape(unique[i].firmware_version) +
+                "\"}";
+        }
+        js += "]}";
+        write_console_line(STD_OUTPUT_HANDLE, js);
+      } else if (unique.empty()) {
+        write_console_line(STD_OUTPUT_HANDLE, "No Olympus DM-5 found.");
+      } else {
+        for (const auto &v : unique) {
+          write_console_line(STD_OUTPUT_HANDLE,
+                             "Olympus DM-5 (" + narrow(v.root) +
+                                 ") disk=" + to_string(v.disk) + " firmware=" +
+                                 (v.firmware_version.empty()
+                                      ? "unknown"
+                                      : v.firmware_version));
+        }
+      }
+      return 0;
+    }
+    // --update
+    const Firmware &f = resolve_cli_firmware(opt);
+    vector<Volume> matching;
+    for (const auto &v : unique) {
+      if (opt.drive.empty() || upper(v.root) == opt.drive)
+        matching.push_back(v);
+    }
+    if (matching.empty())
+      throw Error("No matching Olympus DM-5 recorder found");
+    if (matching.size() > 1)
+      throw Error("Multiple Olympus DM-5 recorders found; specify --drive X:");
+    string installed = update(matching[0], f, opt.firmware_path);
+    if (opt.json) {
+      string js = "{\"ok\":true,\"command\":\"update\",\"target\":\"" +
+                  json_escape(f.version) + "\",\"installed_version\":\"" +
+                  json_escape(installed) + "\",\"root\":\"" +
+                  json_escape(narrow(matching[0].root)) + "\"}";
+      write_console_line(STD_OUTPUT_HANDLE, js);
+    } else {
+      write_console_line(STD_OUTPUT_HANDLE,
+                         "Update complete. Recorder is running firmware " +
+                             installed + ".");
+    }
+    return 0;
+  } catch (const exception &e) {
+    if (want_json) {
+      write_console_line(STD_OUTPUT_HANDLE,
+                         "{\"ok\":false,\"error\":\"" + json_escape(e.what()) +
+                             "\"}");
+    } else {
+      write_console_line(STD_ERROR_HANDLE, string("Error: ") + e.what());
+    }
+    return 1;
+  }
+}
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
+  int argc = 0;
+  LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (argv && argc > 1) {
+    vector<wstring> args(argv, argv + argc);
+    LocalFree(argv);
+    return run_cli(args);
+  }
+  if (argv)
+    LocalFree(argv);
   WNDCLASSW wc = {};
   wc.lpfnWndProc = proc;
   wc.hInstance = instance;

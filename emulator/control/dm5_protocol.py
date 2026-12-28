@@ -253,6 +253,7 @@ class DM5Emulator:
         ctl_port: int = DEFAULT_CTL_PORT,
         gdb_port: Optional[int] = None,
         boot_mode: str = "sdram",
+        boot_key: Optional[str] = None,
         trace_stderr: bool = False,
         start_paused: bool = False,
         qemu_bin_wsl: str = "/home/robbie/src/dm5-qemu/build/qemu-system-arm",
@@ -260,6 +261,8 @@ class DM5Emulator:
         append_flags: List[str] = []
         if boot_mode == "sram":
             append_flags.append("boot=sram")
+        if boot_key:
+            append_flags.append(f"bootkey={boot_key}")
         if trace_stderr:
             append_flags.append("trace=stderr")
 
@@ -294,6 +297,7 @@ class DM5Emulator:
         emmc_path: Optional[Path] = None,
         gdb_port: Optional[int] = None,
         boot_mode: str = "sdram",
+        boot_key: Optional[str] = None,
         trace_stderr: bool = False,
         start_paused: bool = False,
         wait_ready_s: float = 30.0,
@@ -306,6 +310,7 @@ class DM5Emulator:
             ctl_port=self.ctl_port,
             gdb_port=gdb_port,
             boot_mode=boot_mode,
+            boot_key=boot_key,
             trace_stderr=trace_stderr,
             start_paused=start_paused,
         )

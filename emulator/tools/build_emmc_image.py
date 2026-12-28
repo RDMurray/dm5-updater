@@ -30,7 +30,8 @@ from typing import Dict, List, Optional, Tuple
 
 SECTOR_SIZE = 512
 BOOT_FW_SECTOR = 1
-PART1_LBA = 65536          # 32 MiB offset (leaves 32 MiB for MBR + raw firmware)
+PART1_MAX_SECTORS = 137086 # Real hardware Partition 1 limit (~66.94 MiB before B: at LBA 137088)
+PART1_LBA = 65536          # Default 32 MiB offset (auto-expanded to 68 MiB if fw > 32 MiB)
 PART1_SECTORS = 65536      # 32 MiB (A: hidden boot/factory partition)
 PART2_LBA = PART1_LBA + PART1_SECTORS  # 64 MiB offset (131072)
 PART2_SECTORS = 196608     # 96 MiB (B: hidden system partition; st2 files ~42 MiB)
@@ -375,14 +376,18 @@ def parse_st2_manifest(st2_dir: Path) -> List[Tuple[int, int, str]]:
     return entries
 
 
-def build_mbr() -> bytes:
+def build_mbr(
+    part1_lba: int = PART1_LBA,
+    part2_lba: int = PART2_LBA,
+    part3_lba: int = PART3_LBA,
+) -> bytes:
     mbr = bytearray(SECTOR_SIZE)
     # Partition 1: A: boot/factory partition (FAT32 LBA = type 0x0C)
-    struct.pack_into("<BBBBBBBBII", mbr, 446, 0x00, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, PART1_LBA, PART1_SECTORS)
+    struct.pack_into("<BBBBBBBBII", mbr, 446, 0x00, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, part1_lba, PART1_SECTORS)
     # Partition 2: B: hidden system partition (FAT32 LBA = type 0x0C)
-    struct.pack_into("<BBBBBBBBII", mbr, 462, 0x00, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, PART2_LBA, PART2_SECTORS)
+    struct.pack_into("<BBBBBBBBII", mbr, 462, 0x00, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, part2_lba, PART2_SECTORS)
     # Partition 3: C: internal user storage / USB mass storage (FAT32 LBA = type 0x0C)
-    struct.pack_into("<BBBBBBBBII", mbr, 478, 0x00, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, PART3_LBA, PART3_SECTORS)
+    struct.pack_into("<BBBBBBBBII", mbr, 478, 0x00, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF, part3_lba, PART3_SECTORS)
     mbr[510:512] = b"\x55\xAA"
     return bytes(mbr)
 
@@ -423,13 +428,24 @@ def build_emmc_image(
 ) -> dict:
     fw_bytes = firmware_path.read_bytes()
     fw_sha = hashlib.sha256(fw_bytes).hexdigest()
+    fw_sectors = (len(fw_bytes) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    if fw_sectors > PART1_MAX_SECTORS:
+        raise ValueError(
+            f"Firmware image ({len(fw_bytes)} B = {fw_sectors} sectors) exceeds real DM-5 "
+            f"Partition 1 capacity ({PART1_MAX_SECTORS} sectors)"
+        )
+    # Default 32 MiB reserved firmware gap; auto-expand to 68 MiB for large dual-boot images
+    part1_lba = PART1_LBA if (BOOT_FW_SECTOR + fw_sectors) <= PART1_LBA else 139264
+    part2_lba = part1_lba + PART1_SECTORS
+    part3_lba = part2_lba + PART2_SECTORS
+    total_sectors = part3_lba + PART3_SECTORS
 
     # Partition 1 (A:) = Hidden boot/factory partition
-    part_a = Fat32Partition(PART1_SECTORS, "DM5_BOOT", PART1_LBA)
+    part_a = Fat32Partition(PART1_SECTORS, "DM5_BOOT", part1_lba)
     part_a.mkdir("system")
 
     # Partition 2 (B:) = Hidden System partition (all 284 st2 assets under /system/...)
-    part_b = Fat32Partition(PART2_SECTORS, "DM5_SYS", PART2_LBA)
+    part_b = Fat32Partition(PART2_SECTORS, "DM5_SYS", part2_lba)
     part_b.mkdir("system")
     part_b.mkdir("system/update")
 
@@ -456,7 +472,7 @@ def build_emmc_image(
         part_b.add_file("system/T2020_def_prm.dat", def_prm)
 
     # Partition 3 (C:) = Internal User Storage (Olympus DM-5 standard folders)
-    part_c = Fat32Partition(PART3_SECTORS, "OLYMPUS_DM5", PART3_LBA)
+    part_c = Fat32Partition(PART3_SECTORS, "OLYMPUS_DM5", part3_lba)
     for folder in [
         "RECORDER",
         "RECORDER/FOLDER_A",
@@ -486,27 +502,27 @@ def build_emmc_image(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "wb") as fp:
-        fp.truncate(TOTAL_SECTORS * SECTOR_SIZE)
+        fp.truncate(total_sectors * SECTOR_SIZE)
         fp.seek(0)
-        fp.write(build_mbr())
+        fp.write(build_mbr(part1_lba, part2_lba, part3_lba))
         # Write raw firmware at BOOT_FW_SECTOR
         fp.seek(BOOT_FW_SECTOR * SECTOR_SIZE)
         fp.write(fw_bytes)
-        part_a.write_to(fp, PART1_LBA * SECTOR_SIZE)
-        part_b.write_to(fp, PART2_LBA * SECTOR_SIZE)
-        part_c.write_to(fp, PART3_LBA * SECTOR_SIZE)
+        part_a.write_to(fp, part1_lba * SECTOR_SIZE)
+        part_b.write_to(fp, part2_lba * SECTOR_SIZE)
+        part_c.write_to(fp, part3_lba * SECTOR_SIZE)
 
     return {
         "output": str(output_path),
-        "total_bytes": TOTAL_SECTORS * SECTOR_SIZE,
+        "total_bytes": total_sectors * SECTOR_SIZE,
         "firmware": str(firmware_path),
         "firmware_bytes": len(fw_bytes),
         "firmware_sha256": fw_sha,
         "st2_file_count": len(st2_loaded),
         "user_file_count": user_files,
-        "part_a_lba": PART1_LBA,
-        "part_b_lba": PART2_LBA,
-        "part_c_lba": PART3_LBA,
+        "part_a_lba": part1_lba,
+        "part_b_lba": part2_lba,
+        "part_c_lba": part3_lba,
     }
 
 

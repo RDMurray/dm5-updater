@@ -62,7 +62,7 @@ The unmodified firmware binary (`t2020_firm.bin` / `res251.bin`, `14,619,660` by
 ## 4. Storage Layout & Factory Configuration
 
 ### Internal eMMC (`SDHI1` at `0x50090000`, IRQ 29)
-The firmware's MBR scanner (`FUN_30027fbc` / `FUN_301f93a2`) mounts MBR primary partitions sequentially starting at drive letter `A:`. Real DM-5 internal eMMC therefore uses **three FAT32 primary partitions**, replicated by [`emulator/tools/build_emmc_image.py`](../tools/build_emmc_image.py) (`build/emmc_v151.img`, 288 MiB total):
+The firmware's factory MBR template at VA `0x30DAC220` (`f_mkfs` at `0x301B7740`) defines **three primary partitions**, where Partition 1 (`A:`, `boot=0x80`, `type=0x06`, starting at **LBA 1**, `137,086` sectors / `66.94 MiB`) is **not formatted** and holds the raw `t2020_firm.bin` boot image directly; Partition 2 (`B:`, `LBA 137,088`, FAT16) holds `B:/system/`; and Partition 3 (`C:`, `LBA 677,376`, FAT32) holds user storage. The MBR scanner (`FUN_30027fbc` / `FUN_301f93a2`) registers entries sequentially by MBR type byte, so Partition 1 consumes `A:`, pushing system assets to `B:` and user storage to `C:`. [`emulator/tools/build_emmc_image.py`](../tools/build_emmc_image.py) replicates the 3-partition `A:`/`B:`/`C:` layout with raw `t2020_firm.bin` at LBA 1 (`build/emmc_v151.img`, 288 MiB default, auto-expanding for large dual-boot images):
 
 | Region / Partition | Drive | Start LBA | Size | Contents |
 |---|---|---:|---:|---|
@@ -120,7 +120,7 @@ The firmware's MBR scanner (`FUN_30027fbc` / `FUN_301f93a2`) mounts MBR primary 
 - **4×3 keypad matrix (`FUN_3002ee22`, `FUN_3002ed1c`, `FUN_301a9ea2`):**
   - Scanned every **50 ms** with **2-sample debounce** (requires ≥ 100 ms continuous press; `olympus_dm5.c` latches brief taps to a 115 ms minimum pulse).
   - Rows driven active-low: `GIO 86, 108, 109, 85`; Columns read active-low: `GIO 7, 3, 2`.
-  - Logical bits (`row * 3 + col`): `0=F1`, `1=REC`, `2=ERASE/VOICE`, `3=UP/VOL_UP`, `4=DOWN/VOL_DOWN`, `5=RIGHT`, `6=LEFT`, `7=STOP`, `8=OK/PLAY`, `9=MENU/F3`, `10=LIST`, `11=F2`.
+  - Logical bits (`row * 3 + col`, verified from `FUN_301a9ea2`, `FUN_30207ecc`, `FUN_3004f8ee`): `0=unused`, `1=VOICE` (side button), `2=F3` (right soft key), `3=UP/VOL_UP`, `4=DOWN/VOL_DOWN`, `5=RIGHT`, `6=LEFT`, `7=STOP`, `8=OK/PLAY/SELECT`, `9=F1` (left soft key), `10=F2` (middle soft key), `11=REC`.
 - **Direct I/O:** `HOLD` switch on `GIO 4` (active-low), `REC` LED on `GIO 14`, `PLAY` LED on `GIO 15`, backlight PWM at `0xC0101000`.
 
 ### Audio PCM0 (`0x400D0000`), DMAC (`0x40090000`) & SPXK701 DSP OMF HLE

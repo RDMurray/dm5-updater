@@ -15,6 +15,8 @@ IMAGES = {
     (14242828, "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9"): "1.30",
     (14619660, "d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b"): "1.51",
 }
+PART1_MAX_BYTES = 137086 * 512  # 70,188,032 B (real DM-5 Partition 1 limit before B: at LBA 137,088)
+SDRAM_RESET_VECTOR = b"\x18\xf0\x9f\xe5"  # ldr pc, [pc, #0x18]
 
 
 @dataclass(frozen=True)
@@ -24,17 +26,35 @@ class Firmware:
     data: bytes
 
 
-def read_firmware(path):
+def validate_custom_firmware(data):
+    if len(data) <= 0x1004 or len(data) > PART1_MAX_BYTES:
+        raise UpdateError(
+            f"custom firmware size ({len(data)} bytes) must be between 4,101 and "
+            f"{PART1_MAX_BYTES} bytes (Partition 1 capacity)"
+        )
+    if data[3] != 0xEB:
+        raise UpdateError("custom firmware failed sanity check: missing ARM Stage-1 branch at offset 0x0")
+    if data[0x1000:0x1004] != SDRAM_RESET_VECTOR:
+        raise UpdateError("custom firmware failed sanity check: missing ARM SDRAM reset vector at offset 0x1000")
+
+
+def read_firmware(path, allow_custom=False):
+    max_read = PART1_MAX_BYTES if allow_custom else max(size for size, _ in IMAGES)
     try:
         with path.open("rb") as stream:
-            data = stream.read(max(size for size, _ in IMAGES) + 1)
+            data = stream.read(max_read + 1)
     except OSError as exc:
         raise UpdateError(f"reading firmware {path}: {exc}") from exc
     digest = hashlib.sha256(data).hexdigest()
     version = IMAGES.get((len(data), digest))
-    if version is None:
+    if version is not None:
+        return Firmware(version, digest, data)
+    if not allow_custom:
         raise UpdateError("firmware size or SHA-256 does not match the 1.30 or 1.51 image")
-    return Firmware(version, digest, data)
+    validate_custom_firmware(data)
+    print(f"dm5-update: WARNING: using custom unverified firmware image "
+          f"({len(data)} bytes, SHA-256 {digest})", file=sys.stderr)
+    return Firmware("custom", digest, data)
 
 
 def discover(linux, transport, stack, requested, writable):
@@ -130,6 +150,8 @@ def main(argv=None, *, linux=None, transport=None, sleep=time.sleep):
     probe = commands.add_parser("probe", help="identify mounted DM-5 volumes")
     install = commands.add_parser("update", help="stage and submit a verified firmware image")
     install.add_argument("--firmware", type=Path, required=True, metavar="FILE")
+    install.add_argument("--allow-custom-image", action="store_true",
+                         help="allow flashing a custom/dual-boot firmware image (enforces Partition 1 bounds & header checks)")
     for command in (probe, install):
         command.add_argument("--mount", type=Path, metavar="PATH",
                              help="select a single mounted FAT volume root")
@@ -139,7 +161,7 @@ def main(argv=None, *, linux=None, transport=None, sleep=time.sleep):
     updating = args.command == "update"
     try:
         with (linux.lock() if updating else nullcontext()), ExitStack() as stack:
-            firmware = read_firmware(args.firmware) if updating else None
+            firmware = read_firmware(args.firmware, allow_custom=args.allow_custom_image) if updating else None
             requested = args.mount.resolve() if args.mount is not None else None
             eligible = discover(linux, transport, stack, requested, updating)
             if updating:

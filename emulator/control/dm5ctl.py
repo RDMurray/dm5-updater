@@ -94,6 +94,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             ctl_port=args.ctl_port,
             gdb_port=args.gdb_port,
             boot_mode=args.boot_mode,
+            boot_key=args.boot_key,
             trace_stderr=args.trace_stderr,
             start_paused=args.paused,
         )
@@ -237,6 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--emmc", default=str(_default_emmc()))
     p_start.add_argument("--gdb-port", type=int, default=None)
     p_start.add_argument("--boot-mode", choices=["sdram", "sram"], default="sdram")
+    p_start.add_argument("--boot-key", default=None, help="Key held at reset (e.g. F1 for dual-boot Slot 2)")
     p_start.add_argument("--trace-stderr", action="store_true")
     p_start.add_argument("--paused", action="store_true")
     p_start.add_argument("--detach", action="store_true")

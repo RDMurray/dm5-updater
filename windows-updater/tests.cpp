@@ -2,6 +2,7 @@
 #include "main.cpp"
 #undef wWinMain
 #include <iostream>
+#include <memory>
 #include <oleacc.h>
 
 static void test_accessible_status() {
@@ -89,11 +90,74 @@ static void test_keyboard_navigation() {
   DestroyWindow(dialog);
 }
 
+static void test_custom_and_cli() {
+  // 1. Custom firmware validation: valid synthetic dual-boot shape passes
+  vector<unsigned char> good_img(0x4000, 0);
+  good_img[0] = 0x77;
+  good_img[3] = 0xEB;
+  good_img[0x1000] = 0x18;
+  good_img[0x1001] = 0xF0;
+  good_img[0x1002] = 0x9F;
+  good_img[0x1003] = 0xE5;
+  validate_custom_firmware(good_img);
+
+  auto expect_throw = [](auto fn, const char *desc) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const Error &) {
+      threw = true;
+    }
+    if (!threw)
+      throw Error(string("Expected Error for: ") + desc);
+  };
+
+  // Bad Stage-1 opcode
+  auto bad_s1 = good_img;
+  bad_s1[3] = 0x00;
+  expect_throw([&] { validate_custom_firmware(bad_s1); }, "bad stage1");
+
+  // Bad SDRAM reset vector
+  auto bad_sdram = good_img;
+  bad_sdram[0x1000] = 0x00;
+  expect_throw([&] { validate_custom_firmware(bad_sdram); }, "bad sdram vec");
+
+  // Too small
+  vector<unsigned char> tiny(512, 0xEB);
+  expect_throw([&] { validate_custom_firmware(tiny); }, "too small");
+
+  // CLI argument parsing
+  auto p = parse_cli_args({L"DM5Updater.exe", L"--probe", L"--json"});
+  if (p.command != "probe" || !p.json)
+    throw Error("CLI --probe --json parse failed");
+
+  auto u = parse_cli_args({L"DM5Updater.exe", L"--update", L"--firmware",
+                           L"dualboot.bin", L"--allow-custom-image", L"--drive",
+                           L"e:", L"--json"});
+  if (u.command != "update" || !u.allow_custom || !u.json ||
+      u.firmware_path != L"dualboot.bin" || u.drive != L"E:\\")
+    throw Error("CLI --update parse failed");
+
+  // Reject custom version without --allow-custom-image
+  expect_throw(
+      [] {
+        parse_cli_args({L"DM5Updater.exe", L"--update", L"--version",
+                        L"custom", L"--firmware", L"x.bin"});
+      },
+      "custom without --allow-custom-image");
+
+  // Reject unknown option
+  expect_throw(
+      [] { parse_cli_args({L"DM5Updater.exe", L"--bogus"}); },
+      "unknown CLI option");
+}
+
 int wmain(int argc, wchar_t **argv) {
   try {
     if (argc == 2 && wstring(argv[1]) == L"--keyboard") {
       test_keyboard_navigation();
-      std::cout << "Forward and reverse Tab navigation passed.\n";
+      test_custom_and_cli();
+      std::cout << "Keyboard navigation, custom-image checks, and CLI parsing passed.\n";
       return 0;
     }
     if (argc != 3)

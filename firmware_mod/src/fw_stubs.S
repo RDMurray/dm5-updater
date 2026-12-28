@@ -46,6 +46,7 @@ FW_THUMB_FN fw_shell_del_node,        0x3012f8b8
 FW_THUMB_FN update_log_printf,        0x3012f8c4
 FW_THUMB_FN update_snprintf,          0x301399f8
 FW_THUMB_FN fw_syscnt_notify,         0x30131320
+FW_THUMB_FN fw_get_audio_status,      0x30131432
 FW_THUMB_FN fw_rtc_get_datetime,      0x30131d9a
 FW_THUMB_FN fw_codec_clk_lock,        0x30160504
 
@@ -53,7 +54,9 @@ FW_THUMB_FN fw_codec_clk_lock,        0x30160504
 FW_THUMB_FN fw_get_model_code,        0x301588c4
 FW_THUMB_FN fw_is_simple_mode,        0x30158814
 FW_THUMB_FN fw_get_pref_storage,      0x30157e04
+FW_THUMB_FN fw_save_params,           0x30157e0a
 FW_THUMB_FN fw_is_voice_guide_on,     0x30158162
+FW_THUMB_FN fw_set_volume,            0x301584d6
 
 /* ---- GEAL UI & Layout Helpers ---- */
 FW_THUMB_FN fw_trgt_change_stage,     0x30214e82
@@ -91,6 +94,7 @@ FW_THUMB_FN fw_geal_beep,             0x3021d2e0
 FW_THUMB_FN fw_geal_status_bar_init,  0x30208f78
 FW_THUMB_FN fw_geal_status_bar_exit,  0x30208f4a
 FW_THUMB_FN fw_geal_stage_get_submode,0x30207bfc
+FW_THUMB_FN fw_geal_reset_repeat,     0x302088fc
 FW_THUMB_FN fw_get_stage_ctx,         0x301483d8
 
 /* ---- Stock Home.c & PictureBrowser.c Original Callbacks ---- */
@@ -131,7 +135,8 @@ FW_THUMB_FN AudCtrlRun,               0x30219c4a
 FW_THUMB_FN AudCtrlPause,             0x30219cc6
 FW_THUMB_FN AudCtrlStop,              0x30219d42
 FW_THUMB_FN AudCtrlSetPosition,       0x30219ec2
-FW_THUMB_FN AudCtrlGetPosition,       0x30219f84
+FW_THUMB_FN AudCtrlGetPosition,       0x30219e96
+FW_THUMB_FN AudCtrlSetVolume,         0x3021a06c
 FW_THUMB_FN AudCtrlSetSpeed,          0x3021a11e
 FW_THUMB_FN AudCtrlCloseHandle,       0x30219838
 FW_THUMB_FN fw_play_opt_get1,         0x301584d0

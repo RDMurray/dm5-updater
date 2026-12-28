@@ -191,16 +191,17 @@ static void render_screen(void) {
     } else if (g_state == FMODE_STATE_PLAYING || g_state == FMODE_STATE_PLAY_PAUSED ||
                g_state == FMODE_STATE_PLAY_STOPPED) {
         uint32_t sec = fmode_play_elapsed_sec();
+        int vol = fmode_play_get_volume();
         const char *tag = (g_state == FMODE_STATE_PLAYING) ? "PLAY" :
                           (g_state == FMODE_STATE_PLAY_PAUSED) ? "PAUSE" : "STOP";
-        update_snprintf(g_msg_buf, sizeof(g_msg_buf), "%s %02u:%02u",
-                        tag, (unsigned)(sec / 60u), (unsigned)(sec % 60u));
+        update_snprintf(g_msg_buf, sizeof(g_msg_buf), "%s %02u:%02u VOL %02d",
+                        tag, (unsigned)(sec / 60u), (unsigned)(sec % 60u), vol);
         set_header_ascii(g_msg_buf);
         uint16_t hint[64];
         render_row(0, g_active_file_name_w, 1, 0);
-        dm5_ascii_to_utf16(hint, 64, "OK:Play/Pause  L/R:Seek");
+        dm5_ascii_to_utf16(hint, 64, "UP/DN:Vol  L/R:Prev/Next");
         render_row(1, hint, 0, 0);
-        dm5_ascii_to_utf16(hint, 64, "STOP:Stop  F1:List");
+        dm5_ascii_to_utf16(hint, 64, "OK:Play/Pause  F1:List");
         render_row(2, hint, 0, 0);
     } else if (g_state == FMODE_STATE_RECORDING || g_state == FMODE_STATE_REC_PAUSED) {
         uint32_t sec = fmode_rec_elapsed_sec();
@@ -253,7 +254,12 @@ static void enter_browse_state(int target_cursor, int announce_dir) {
 
     if (announce_dir) {
         if (fs_browser_depth() == 0) {
-            fmode_tts_speak_ascii("Folder Mode");
+            const FolderEntry *e = fs_browser_entry(g_browse_cursor);
+            if (e) {
+                fmode_tts_speak_prefix_utf16("Folder Mode, ", e->name_w);
+            } else {
+                fmode_tts_speak_ascii("Folder Mode");
+            }
         } else if (count == 0) {
             fmode_tts_speak_ascii("Empty folder");
         } else {
@@ -354,23 +360,35 @@ static void handle_browse_key(uint16_t key, int16_t *ev) {
     switch (key) {
     case DM5_KEY_UP:
     case DM5_KEY_UP_REP:
+        if (key == DM5_KEY_UP_REP && (*(int *)(ev + 2) != 1)) return;
         if (count > 0) {
             fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 1);
             g_browse_cursor = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
-            fw_geal_beep(1);
             render_screen();
-            announce_focused_browse_item();
+            if (key == DM5_KEY_UP) {
+                if (fw_is_voice_guide_on()) {
+                    announce_focused_browse_item();
+                } else {
+                    fw_geal_beep((g_browse_cursor == 0) ? 4 : 1);
+                }
+            }
         }
         return;
 
     case DM5_KEY_DOWN:
     case DM5_KEY_DOWN_REP:
+        if (key == DM5_KEY_DOWN_REP && (*(int *)(ev + 2) != 1)) return;
         if (count > 0) {
             fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 2);
             g_browse_cursor = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
-            fw_geal_beep(1);
             render_screen();
-            announce_focused_browse_item();
+            if (key == DM5_KEY_DOWN) {
+                if (fw_is_voice_guide_on()) {
+                    announce_focused_browse_item();
+                } else {
+                    fw_geal_beep((g_browse_cursor == 0) ? 4 : 8);
+                }
+            }
         }
         return;
 
@@ -438,16 +456,30 @@ static void handle_context_menu_key(uint16_t key, int16_t *ev) {
     switch (key) {
     case DM5_KEY_UP:
     case DM5_KEY_UP_REP:
+        if (key == DM5_KEY_UP_REP && (*(int *)(ev + 2) != 1)) return;
         fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 1);
         render_screen();
-        fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+        if (key == DM5_KEY_UP) {
+            if (fw_is_voice_guide_on()) {
+                fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+            } else {
+                fw_geal_beep(1);
+            }
+        }
         return;
 
     case DM5_KEY_DOWN:
     case DM5_KEY_DOWN_REP:
+        if (key == DM5_KEY_DOWN_REP && (*(int *)(ev + 2) != 1)) return;
         fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 2);
         render_screen();
-        fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+        if (key == DM5_KEY_DOWN) {
+            if (fw_is_voice_guide_on()) {
+                fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+            } else {
+                fw_geal_beep(8);
+            }
+        }
         return;
 
     case DM5_KEY_OK:
@@ -546,10 +578,66 @@ static void handle_confirm_delete_key(uint16_t key, int16_t *ev) {
     fw_default_sys_event(ev);
 }
 
+/* Stock DM-5 CD-player previous-track threshold (verified from FUN_301d9f60 uRam301da7d0 = 2000 ms) */
+#define DM5_PREV_RESTART_THRESHOLD_MS 2000ull
+
+static int find_adjacent_audio_entry(int cur_idx, int dir) {
+    int count = fs_browser_count();
+    if (count <= 0) return -1;
+    if (cur_idx < 0 || cur_idx >= count) cur_idx = 0;
+
+    int idx = cur_idx;
+    for (int step = 0; step < count; step++) {
+        idx += dir;
+        if (idx < 0) idx = count - 1;
+        else if (idx >= count) idx = 0;
+        const FolderEntry *e = fs_browser_entry(idx);
+        if (e && !e->is_dir && e->audio_fmt != AUDIO_FMT_NONE) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+static void switch_playback_track(int target_idx, int auto_play) {
+    const FolderEntry *e = fs_browser_entry(target_idx);
+    if (!e || e->is_dir) return;
+    if (fs_browser_build_entry_path_w(target_idx, g_active_file_path_w, FMODE_MAX_PATH) != 0) {
+        return;
+    }
+    dm5_utf16_copy(g_active_file_name_w, FMODE_MAX_NAME, e->name_w);
+    g_browse_cursor = target_idx;
+
+    if (auto_play) {
+        int rc = fmode_play_start(g_active_file_path_w);
+        if (rc != 0) {
+            g_state = FMODE_STATE_PLAY_STOPPED;
+            render_screen();
+            fw_geal_beep(0x800);
+            fmode_tts_speak_ascii("Playback error");
+            return;
+        }
+        g_state = FMODE_STATE_PLAYING;
+        render_screen();
+    } else {
+        if (fmode_play_is_active()) {
+            fmode_play_stop();
+        }
+        g_state = FMODE_STATE_PLAY_STOPPED;
+        render_screen();
+        if (fw_is_voice_guide_on()) {
+            fmode_tts_speak_utf16(g_active_file_name_w);
+        } else {
+            fw_geal_beep(1);
+        }
+    }
+}
+
 static void handle_playback_key(uint16_t key, int16_t *ev) {
     switch (key) {
     case DM5_KEY_F1:
         /* Native Recorder parity: F1 goes back to file list */
+        fmode_play_flush_volume();
         if (fmode_play_is_active()) {
             fmode_play_stop();
         }
@@ -557,11 +645,44 @@ static void handle_playback_key(uint16_t key, int16_t *ev) {
         enter_browse_state(g_browse_cursor, 1);
         return;
 
+    case DM5_KEY_UP:
+    case DM5_KEY_UP_REP: {
+        if (key == DM5_KEY_UP_REP && (*(int *)(ev + 2) != 1)) return;
+        int vol = fmode_play_get_volume();
+        int new_vol = (vol < 30) ? (vol + 1) : 30;
+        if (new_vol != vol) {
+            fmode_play_set_volume(new_vol);
+        }
+        render_screen();
+        if (key == DM5_KEY_UP && g_state != FMODE_STATE_PLAYING) {
+            fw_geal_beep((new_vol >= 30) ? 0x20 : 1);
+        }
+        return;
+    }
+
+    case DM5_KEY_DOWN:
+    case DM5_KEY_DOWN_REP: {
+        if (key == DM5_KEY_DOWN_REP && (*(int *)(ev + 2) != 1)) return;
+        int vol = fmode_play_get_volume();
+        int new_vol = (vol > 0) ? (vol - 1) : 0;
+        if (new_vol != vol) {
+            fmode_play_set_volume(new_vol);
+        }
+        render_screen();
+        if (key == DM5_KEY_DOWN && g_state != FMODE_STATE_PLAYING) {
+            fw_geal_beep((new_vol == 0) ? 0x20 : 8);
+        }
+        return;
+    }
+
     case DM5_KEY_OK:
         if (g_state == FMODE_STATE_PLAY_STOPPED) {
             if (fmode_play_start(g_active_file_path_w) == 0) {
                 g_state = FMODE_STATE_PLAYING;
                 render_screen();
+            } else {
+                fw_geal_beep(0x800);
+                fmode_tts_speak_ascii("Playback error");
             }
         } else {
             fmode_play_toggle_pause();
@@ -584,18 +705,38 @@ static void handle_playback_key(uint16_t key, int16_t *ev) {
         return;
 
     case DM5_KEY_LEFT:
-        if (fmode_play_is_active()) {
-            fmode_play_seek_delta_ms(-5000);
+        /* CD-player style previous: restart current file if >= 2.0s in; otherwise previous audio file */
+        if (fmode_play_is_active() && fmode_play_pos_ms() >= DM5_PREV_RESTART_THRESHOLD_MS) {
+            fmode_play_restart();
             render_screen();
+            return;
+        }
+        {
+            int prev_idx = find_adjacent_audio_entry(g_browse_cursor, -1);
+            if (prev_idx >= 0) {
+                if (prev_idx == g_browse_cursor && fmode_play_is_active()) {
+                    fmode_play_restart();
+                    render_screen();
+                } else {
+                    switch_playback_track(prev_idx, g_state != FMODE_STATE_PLAY_STOPPED);
+                }
+            }
         }
         return;
 
-    case DM5_KEY_RIGHT:
-        if (fmode_play_is_active()) {
-            fmode_play_seek_delta_ms(10000);
-            render_screen();
+    case DM5_KEY_RIGHT: {
+        /* CD-player style next: skip to next audio file in current folder */
+        int next_idx = find_adjacent_audio_entry(g_browse_cursor, 1);
+        if (next_idx >= 0) {
+            if (next_idx == g_browse_cursor && fmode_play_is_active()) {
+                fmode_play_restart();
+                render_screen();
+            } else {
+                switch_playback_track(next_idx, g_state != FMODE_STATE_PLAY_STOPPED);
+            }
         }
         return;
+    }
 
     case DM5_KEY_F2:
         if (g_state == FMODE_STATE_PLAY_STOPPED) {
@@ -609,7 +750,7 @@ static void handle_playback_key(uint16_t key, int16_t *ev) {
         return;
 
     default:
-        /* Volume / system events fall through cleanly */
+        /* System events fall through cleanly */
         fw_default_sys_event(ev);
         return;
     }
@@ -636,9 +777,11 @@ static void handle_recording_key(uint16_t key, int16_t *ev) {
     }
 
     default:
-        /* Block accidental navigation keys while recording; allow critical system events */
-        if (ev && ev[0] != DM5_EV_KEY) {
-            fmode_force_stop_media();
+        /* Block accidental navigation keys while recording; forward system events (USB/power/alarm) */
+        if (key >= 0x30) {
+            if (key == 0x3A) {
+                fmode_force_stop_media();
+            }
             fw_default_sys_event(ev);
         }
         return;
@@ -656,6 +799,7 @@ void fmode_stage_on_enter(void) {
 void fmode_stage_on_exit(void) {
     fw_geal_stop_timer(1);
     fmode_force_stop_media();
+    fmode_play_flush_volume();
     fs_browser_save_config();
 }
 
@@ -702,11 +846,11 @@ void fmode_stage_on_event(int16_t *ev) {
         return;
     }
 
-    /* Non-key system event (USB attach, low battery, power off, etc.) */
+    /* Non-key event (other timers, repaint ticks, etc.): forward cleanly without stopping media!
+     * Stage exit transitions (USB attach, power off, alarm) invoke fmode_stage_on_exit() which
+     * cleanly flushes playback/recording.
+     */
     if (ev[0] != DM5_EV_KEY) {
-        if (fmode_rec_is_active() || fmode_play_is_active()) {
-            fmode_force_stop_media();
-        }
         fw_default_sys_event(ev);
         return;
     }

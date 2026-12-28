@@ -3,10 +3,11 @@
 Build the Olympus DM-5 (v1.51) Folder Mode C overlay and package it into a
 fail-safe Dual-Boot firmware image (`build/t2020_firm_folder_mode.bin`).
 
-Slot 1 (default boot):   100% unmodified stock DM-5 v1.51.
-Slot 2 (F1 at power-on): Stock v1.51 SDRAM image + heap carve-out (0x33600000) +
-                         register-safe binary hooks + ARM boot relocator +
-                         Clang/LLD-compiled C overlay linked at 0x33600000.
+Slot 2 (default boot):      Stock v1.51 SDRAM image + heap carve-out (0x33600000) +
+                            register-safe binary hooks + ARM boot relocator +
+                            Clang/LLD-compiled C overlay linked at 0x33600000.
+Slot 1 (F1 at power-on):    100% unmodified stock DM-5 v1.51 (also automatic fallback
+                            if Slot 2 ever fails header/checksum verification).
 """
 
 from __future__ import annotations
@@ -235,6 +236,7 @@ def build_mod_firmware(
     output_path: Path,
     build_dir: Path,
     trigger_key: str = "F1",
+    default_slot: int = 2,
 ) -> dict:
     mod_dir = REPO_ROOT / "firmware_mod"
     elf_path, bin_path, syms = compile_overlay(mod_dir, build_dir)
@@ -327,6 +329,18 @@ def build_mod_firmware(
         "FUN_3016f742 -> hook_audenc_fopen",
     )
 
+    # 6. Fix stock Olympus v1.51 bug in TTS broker task (FUN_30159dc6 @ 0x30159f6a..0x30159f7a):
+    # When draining queued TTS requests, stock code checked OLD opcode [sp,#0x218] (9986) instead of
+    # NEW opcode [sp,#0x214] (9985) for opcodes 2/8/9, causing stale/freed UTF-16 pointers whenever a
+    # TTS_SpeakUTF16 (opcode 2) immediately followed a TTS_SpeakGuideID (opcode 1) in the 150ms window.
+    apply_patch_checked(
+        sdram,
+        0x30159f6a,
+        bytes.fromhex("8699022905d08699082902d08699092906d1"),
+        bytes.fromhex("8599022905d08599082902d08599092906d1"),
+        "FUN_30159dc6 TTS drain opcode bugfix (sp+#0x218 -> sp+#0x214)",
+    )
+
     # 3. Append ARM boot relocator + overlay binary after stock SDRAM image
     while len(sdram) % 4 != 0:
         sdram.append(0)
@@ -360,6 +374,7 @@ def build_mod_firmware(
         trigger_key=trigger_key,
         load_addr=SDRAM_BASE,
         entry_addr=reloc_va,
+        default_slot=default_slot,
     )
     db_info.update(
         {
@@ -384,10 +399,17 @@ def main() -> int:
     ap.add_argument("-o", "--output", type=Path, default=default_out)
     ap.add_argument("--build-dir", type=Path, default=default_build)
     ap.add_argument("--trigger-key", default="F1")
+    ap.add_argument("--default-slot", type=int, default=2, choices=(1, 2))
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    info = build_mod_firmware(args.stock_fw, args.output, args.build_dir, trigger_key=args.trigger_key)
+    info = build_mod_firmware(
+        args.stock_fw,
+        args.output,
+        args.build_dir,
+        trigger_key=args.trigger_key,
+        default_slot=args.default_slot,
+    )
     if args.json:
         print(json.dumps(info, indent=2))
     else:

@@ -128,13 +128,16 @@ extern void  fw_shell_del_node(ShellNode *node);
 extern void  update_log_printf(const char *s);
 extern int   update_snprintf(char *buf, size_t sz, const char *fmt, ...);
 extern int   fw_syscnt_notify(int a, uint32_t mask);
+extern uint32_t fw_get_audio_status(void);
 extern int   fw_rtc_get_datetime(void *out_dt);
 extern int   fw_codec_clk_lock(int lock);
 
 extern uint32_t fw_get_model_code(void);
 extern int      fw_is_simple_mode(void);
 extern int      fw_get_pref_storage(void);
+extern void     fw_save_params(void);
 extern uint8_t  fw_is_voice_guide_on(void);
+extern int      fw_set_volume(uint32_t vol, int save_to_flash);
 
 extern int   fw_trgt_change_stage(int zero, uint16_t stage_id, int flag);
 extern int   fw_change_stage_wrap(int ctx, uint16_t stage_id, int flag);
@@ -171,6 +174,7 @@ extern void  fw_geal_beep(int mask);
 extern void  fw_geal_status_bar_init(void);
 extern void  fw_geal_status_bar_exit(void);
 extern int   fw_geal_stage_get_submode(void);
+extern void  fw_geal_reset_repeat(void);
 extern int   fw_get_stage_ctx(int idx);
 
 extern void  fw_home_on_enter(void);
@@ -209,7 +213,8 @@ extern int   AudCtrlRun(void *handle);
 extern int   AudCtrlPause(void *handle);
 extern int   AudCtrlStop(void *handle);
 extern int   AudCtrlSetPosition(void *handle, void *ctx, uint32_t lo, uint32_t hi);
-extern int   AudCtrlGetPosition(void *handle, uint32_t *out_lo, uint32_t *out_hi);
+extern int   AudCtrlGetPosition(void *handle, uint64_t *out_ms);
+extern int   AudCtrlSetVolume(void *handle, uint32_t vol);
 extern int   AudCtrlSetSpeed(void *handle, int speed_pct);
 extern int   AudCtrlCloseHandle(void *handle);
 extern int   fw_play_opt_get1(void);

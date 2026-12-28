@@ -25,9 +25,11 @@ static void    *g_play_handle = NULL;
 static int      g_play_mbx = 0;
 static int      g_play_paused = 0;
 static int      g_syscnt_locked = 0;
+static int      g_vol_dirty = 0;
 static uint32_t g_elapsed_sec = 0;
 static uint64_t g_cur_pos_ms = 0;
 static uint16_t g_play_path_w[FMODE_MAX_PATH];
+static uint16_t g_restart_path_w[FMODE_MAX_PATH];
 static AudCtrlOpts g_play_opts;
 
 static void ensure_play_mbx(void) {
@@ -143,13 +145,62 @@ int fmode_play_toggle_pause(void) {
     return 0;
 }
 
+int fmode_play_get_volume(void) {
+    int vol = fw_play_opt_get1();
+    if (vol < 0) vol = 0;
+    if (vol > 30) vol = 30;
+    return vol;
+}
+
+void fmode_play_set_volume(int vol) {
+    if (vol < 0) vol = 0;
+    if (vol > 30) vol = 30;
+    fw_set_volume((uint32_t)vol, 0);
+    if (g_play_handle) {
+        AudCtrlSetVolume(g_play_handle, (uint32_t)vol);
+    }
+    g_vol_dirty = 1;
+}
+
+void fmode_play_flush_volume(void) {
+    if (g_vol_dirty) {
+        fw_save_params();
+        g_vol_dirty = 0;
+    }
+}
+
+uint64_t fmode_play_pos_ms(void) {
+    if (!g_play_handle) return 0;
+    uint64_t pos_ms = 0;
+    if (AudCtrlGetPosition(g_play_handle, &pos_ms) == 0) {
+        g_cur_pos_ms = pos_ms;
+        g_elapsed_sec = (uint32_t)dm5_udiv64(g_cur_pos_ms, 1000u);
+    }
+    return g_cur_pos_ms;
+}
+
+int fmode_play_restart(void) {
+    if (!g_play_handle) return -1;
+    int rc = AudCtrlSetPosition(g_play_handle, NULL, 0u, 0u);
+    if (rc == 0) {
+        g_cur_pos_ms = 0;
+        g_elapsed_sec = 0;
+        return 0;
+    }
+    /* Fallback: reopen same file from 0:00 if codec rejected live seek */
+    int was_paused = g_play_paused;
+    dm5_utf16_copy(g_restart_path_w, FMODE_MAX_PATH, g_play_path_w);
+    rc = fmode_play_start(g_restart_path_w);
+    if (rc == 0 && was_paused) {
+        fmode_play_toggle_pause();
+    }
+    return rc;
+}
+
 int fmode_play_seek_delta_ms(int delta_ms) {
     if (!g_play_handle) return -1;
-    uint32_t lo = 0, hi = 0;
-    if (AudCtrlGetPosition(g_play_handle, &lo, &hi) == 0) {
-        g_cur_pos_ms = ((uint64_t)hi << 32) | (uint64_t)lo;
-    }
-    int64_t target = (int64_t)g_cur_pos_ms + (int64_t)delta_ms;
+    uint64_t pos_ms = fmode_play_pos_ms();
+    int64_t target = (int64_t)pos_ms + (int64_t)delta_ms;
     if (target < 0) target = 0;
     uint32_t t_lo = (uint32_t)((uint64_t)target & 0xFFFFFFFFu);
     uint32_t t_hi = (uint32_t)(((uint64_t)target >> 32) & 0xFFFFFFFFu);
@@ -214,9 +265,9 @@ void fmode_play_poll_tick(void) {
     }
 
     if (!g_play_paused) {
-        uint32_t lo = 0, hi = 0;
-        if (AudCtrlGetPosition(g_play_handle, &lo, &hi) == 0) {
-            g_cur_pos_ms = ((uint64_t)hi << 32) | (uint64_t)lo;
+        uint64_t pos_ms = 0;
+        if (AudCtrlGetPosition(g_play_handle, &pos_ms) == 0) {
+            g_cur_pos_ms = pos_ms;
             g_elapsed_sec = (uint32_t)dm5_udiv64(g_cur_pos_ms, 1000u);
         } else {
             g_elapsed_sec++;

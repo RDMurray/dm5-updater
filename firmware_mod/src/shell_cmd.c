@@ -28,7 +28,7 @@ static void cmd_status(void) {
     dm5_utf16_to_ascii(g_shell_dir_ascii, sizeof(g_shell_dir_ascii), fs_browser_cur_dir_w());
     update_snprintf(
         g_shell_line, sizeof(g_shell_line),
-        "fmode: home=%d hcur=%d active=%d state=%d depth=%d count=%d dir=%s simple=%d vg=%d sd_det=%d vol=0x%x",
+        "fmode: home=%d hcur=%d active=%d state=%d depth=%d count=%d dir=%s simple=%d vg=%d pvol=%d sd_det=%d vol=0x%x",
         g_on_home_screen,
         g_on_home_screen ? fw_geal_list_get_cursor(DM5_HOME_LIST_WIDGET) : -1,
         g_folder_mode_active,
@@ -36,7 +36,7 @@ static void cmd_status(void) {
         fs_browser_depth(),
         fs_browser_count(),
         g_shell_dir_ascii[0] ? g_shell_dir_ascii : "<ROOT>",
-        simple, vg, sd_det, (unsigned)vol_mask);
+        simple, vg, fmode_play_get_volume(), sd_det, (unsigned)vol_mask);
     dm5_log_line(g_shell_line);
 }
 
@@ -121,7 +121,6 @@ static void cmd_speak(int argc, char **argv) {
     }
     msg[pos] = '\0';
     size_t ulen = dm5_ascii_to_utf16(g_shell_path_w, 260, msg);
-    TTS_Stop();
     int rc = TTS_SpeakUTF16(g_shell_path_w, (int)ulen);
     update_snprintf(g_shell_line, sizeof(g_shell_line), "fmode speak (%u chars) -> %d", (unsigned)ulen, rc);
     dm5_log_line(g_shell_line);

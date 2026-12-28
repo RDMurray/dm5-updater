@@ -154,13 +154,36 @@ void hook_home_on_event(int16_t *ev) {
             return;
         }
 
-        /* Delegate UP/DOWN to stock Home, then speak "Folder Mode" if landed on it */
+        /* Handle UP/DOWN landing on Folder Mode cleanly (no spurious beep when Voice Guide is ON) */
         if (key == DM5_KEY_UP || key == DM5_KEY_DOWN ||
             key == DM5_KEY_UP_REP || key == DM5_KEY_DOWN_REP) {
-            fw_home_on_event(ev);
-            if (fw_geal_list_get_cursor(DM5_HOME_LIST_WIDGET) == folder_idx) {
-                fmode_tts_speak_ascii("Folder Mode");
+            int is_rep = (key == DM5_KEY_UP_REP || key == DM5_KEY_DOWN_REP);
+            if (is_rep && (*(int *)(ev + 2) != 1)) {
+                fw_home_on_event(ev);
+                return;
             }
+            int total = hook_home_get_count();
+            int going_up = (key == DM5_KEY_UP || key == DM5_KEY_UP_REP);
+            int next_cur = going_up
+                               ? ((cursor == 0) ? (total - 1) : (cursor - 1))
+                               : ((cursor + 1 >= total) ? 0 : (cursor + 1));
+            if (next_cur == folder_idx) {
+                if (!is_rep) {
+                    fw_geal_reset_repeat();
+                }
+                fw_geal_list_move_cursor(DM5_HOME_LIST_WIDGET, going_up ? 1 : 2);
+                hook_home_redraw();
+                home_redraw_commit();
+                if (!is_rep) {
+                    if (fw_is_voice_guide_on()) {
+                        fmode_tts_speak_ascii("Folder Mode");
+                    } else {
+                        fw_geal_beep(going_up ? 1 : 8);
+                    }
+                }
+                return;
+            }
+            fw_home_on_event(ev);
             return;
         }
     }

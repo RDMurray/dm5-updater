@@ -77,6 +77,18 @@ int32_t __aeabi_idiv(int32_t n, int32_t d) {
     return neg ? -(int32_t)q : (int32_t)q;
 }
 
+int64_t __aeabi_idivmod(int32_t n, int32_t d) {
+    if (d == 0) return 0;
+    int neg_q = ((n < 0) ^ (d < 0));
+    int neg_r = (n < 0);
+    uint32_t un = (n < 0) ? (uint32_t)(-n) : (uint32_t)n;
+    uint32_t ud = (d < 0) ? (uint32_t)(-d) : (uint32_t)d;
+    uint64_t qr = __aeabi_uidivmod(un, ud);
+    int32_t q = neg_q ? -(int32_t)(uint32_t)qr : (int32_t)(uint32_t)qr;
+    int32_t r = neg_r ? -(int32_t)(uint32_t)(qr >> 32) : (int32_t)(uint32_t)(qr >> 32);
+    return ((int64_t)(uint32_t)r << 32) | (int64_t)(uint32_t)q;
+}
+
 void *dm5_memset(void *dst, int c, size_t n) {
     return memset(dst, c, n);
 }

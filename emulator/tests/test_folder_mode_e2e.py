@@ -3,8 +3,8 @@
 Full-system QEMU E2E tests for the Olympus DM-5 Folder Mode C overlay.
 
 Tests in true `boot=sram` dual-boot mode with BOTH virtual eMMC (C:) and virtual microSD (D:):
-  1. Slot-1 safety check: default boot (no F1) runs unmodified stock v1.51 (`110920-01`).
-  2. Slot-2 boot (`bootkey=F1`): boots `110920-FM`, mounts both C: and D: (`vol=0x3`, `sd_det=1`),
+  1. Slot-1 recovery check: holding F1 at power-on boots unmodified stock v1.51 (`110920-01`).
+  2. Slot-2 default boot (no key held): boots `110920-FM`, mounts both C: and D: (`vol=0x3`, `sd_det=1`),
      shows "Folder Mode" on Main Menu with non-silent Nuance TTS Voice Guidance.
   3. Deep arbitrary-folder browsing on D: (`Notes/Meeting_2026/Subfolder/deep_clip.wav`),
      parent cursor restore, `F3` Context Menu -> `New Folder` (`NEW_001`), `F2` Erase cancel &
@@ -85,14 +85,14 @@ class TestFolderModeE2E(unittest.TestCase):
         if hasattr(cls, "_tmp"):
             cls._tmp.cleanup()
 
-    def test_01_slot1_default_boots_unmodified_stock_v151(self):
+    def test_01_slot1_f1_hold_boots_unmodified_stock_v151(self):
         emu = DM5Emulator(qmp_port=self.qmp_port, uart_port=self.uart_port, ctl_port=self.ctl_port)
         try:
             emu.launch(
                 fw_path=self.mod_fw,
                 emmc_path=self.emmc_img,
                 boot_mode="sram",
-                boot_key=None,
+                boot_key="F1",
                 wait_ready_s=25.0,
             )
             deadline = time.monotonic() + 60.0
@@ -102,12 +102,12 @@ class TestFolderModeE2E(unittest.TestCase):
                 if "110920-01" in banner:
                     break
                 time.sleep(0.25)
-            self.assertIn("110920-01", banner, "Default Slot-1 boot must remain unmodified stock v1.51")
+            self.assertIn("110920-01", banner, "Holding F1 at boot must run unmodified stock v1.51")
             self.assertNotIn("110920-FM", banner)
         finally:
             emu.close(terminate=True)
 
-    def test_02_slot2_folder_mode_full_workflow_and_tts(self):
+    def test_02_slot2_default_folder_mode_full_workflow_and_tts(self):
         emu = DM5Emulator(qmp_port=self.qmp_port + 10, uart_port=self.uart_port + 10, ctl_port=self.ctl_port + 10)
         try:
             emu.launch(
@@ -115,7 +115,7 @@ class TestFolderModeE2E(unittest.TestCase):
                 emmc_path=self.emmc_img,
                 sd_path=self.sd_img,
                 boot_mode="sram",
-                boot_key="F1",
+                boot_key=None,
                 wait_ready_s=25.0,
             )
             deadline = time.monotonic() + 65.0
@@ -126,12 +126,9 @@ class TestFolderModeE2E(unittest.TestCase):
                 if "110920-FM" in banner and st.get("mmu") and st.get("ticks", 0) > 6500:
                     break
                 time.sleep(0.3)
-            self.assertIn("110920-FM", banner, "F1 Slot-2 boot must start Folder Mode overlay")
+            self.assertIn("110920-FM", banner, "Default boot must start Slot-2 Folder Mode overlay")
 
             time.sleep(2.0)
-            # Release F1 boot-trigger key once firmware is booted
-            emu.key_event("F1", False)
-            time.sleep(0.5)
 
             # Advance first-boot wizards until Main Menu is active
             deadline = time.monotonic() + 45.0
@@ -146,32 +143,60 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertIn("sd_det=1", st_txt)
             self.assertIn("vol=0x3", st_txt)
 
-            # Wrap UP to item 7 (Folder Mode) and verify dynamic Nuance TTS speech
+            # Wait for initial Home speech to settle, then wrap UP to item 7 (Folder Mode)
+            # and verify real dynamic Nuance TTS speech (zero `tts cancel` / `rel err`).
+            time.sleep(2.5)
+            emu.uart.read_all(clear=True)
             emu.audio_drain()
             emu.key_tap("UP", hold_ms=250)
             wav_path = Path(self._tmp.name) / "tts_folder_mode.wav"
-            aud = emu.record_audio_wav(wav_path, seconds=2.0)
-            self.assertGreater(aud["peak"], 1000, "Nuance TTS should speak 'Folder Mode'")
+            aud = emu.record_audio_wav(wav_path, seconds=2.5)
+            uart_home_up = emu.uart.read_all(clear=True)
+            self.assertNotIn("tts cancel", uart_home_up)
+            self.assertNotIn("rel err", uart_home_up)
+            self.assertGreater(aud["peak"], 1500, "Nuance TTS should speak 'Folder Mode'")
             self.assertGreater(aud["rms"], 50.0)
 
             st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
             self.assertIn("hcur=7", st_txt)
 
             # Enter Folder Mode -> verify drive picker shows ONLY C: and D: (never A:/B:)
+            # and speaks "Folder Mode, Internal (C:)"
+            emu.audio_drain()
             emu.key_tap("OK", hold_ms=250)
-            time.sleep(1.2)
+            wav_enter = Path(self._tmp.name) / "tts_enter_fmode.wav"
+            aud_enter = emu.record_audio_wav(wav_enter, seconds=2.2)
+            self.assertGreater(aud_enter["peak"], 1500, "Nuance TTS should speak on entering Folder Mode")
             ui_root = _paced_shell(emu, "fmode ui", wait_s=0.8)
             self.assertIn("Internal (C:)", ui_root)
             self.assertIn("SD Card (D:)", ui_root)
             self.assertNotIn("(A:)", ui_root)
             self.assertNotIn("(B:)", ui_root)
 
-            # Enter C: -> verify System is hidden
+            # Enter C: -> verify System is hidden and rapid keypresses never deadlock TTS/UI
             emu.key_tap("OK", hold_ms=250)
             time.sleep(1.0)
             ui_c = _paced_shell(emu, "fmode ui", wait_s=0.8)
             self.assertIn("RECORDER", ui_c)
             self.assertNotIn("System", ui_c)
+
+            emu.uart.read_all(clear=True)
+            for _ in range(15):
+                emu.key_tap("DOWN", hold_ms=100)
+                time.sleep(0.12)
+            time.sleep(1.2)
+            uart_stress = emu.uart.read_all(clear=True)
+            self.assertNotIn("tts cancel", uart_stress)
+            self.assertNotIn("rel err", uart_stress)
+            ui_before = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            emu.key_tap("DOWN", hold_ms=200)
+            time.sleep(0.8)
+            ui_after = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertNotEqual(
+                [l for l in ui_before.splitlines() if "cursor=" in l],
+                [l for l in ui_after.splitlines() if "cursor=" in l],
+                "UI cursor must remain responsive after 15 rapid keypresses",
+            )
 
             # Back up to drive picker (LEFT), then enter SD Card (D:)
             emu.key_tap("LEFT", hold_ms=250)

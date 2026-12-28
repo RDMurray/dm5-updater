@@ -41,11 +41,13 @@ extern int g_folder_mode_active;
 extern int g_returning_from_folder_mode;
 extern int g_on_home_screen;
 
-/* ---- tts_helper.c ---- */
+/* ---- tts_helper.c & tts_stream.c ---- */
 void fmode_tts_stop(void);
 void fmode_tts_speak_ascii(const char *text);
 void fmode_tts_speak_utf16(const uint16_t *text_w);
 void fmode_tts_speak_prefix_utf16(const char *prefix_ascii, const uint16_t *name_w);
+void fmode_tts_mark_enqueue(void);
+void fmode_tts_format_stats(char *out, size_t out_sz);
 
 /* ---- home_hook.c ---- */
 int  home_folder_idx(void);

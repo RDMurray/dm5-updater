@@ -41,6 +41,9 @@ FW_ARM_FN   tk_get_mpf,               0x30141684
 FW_ARM_FN   tk_rel_mpf,               0x30141710
 FW_ARM_FN   tk_cre_mbx,               0x30142040
 FW_ARM_FN   tk_del_mbx,               0x30142068
+FW_ARM_FN   tk_ref_mbx,               0x30325e54
+FW_ARM_FN   tk_ref_tsk,               0x30325e84
+FW_ARM_FN   tk_get_otm,               0x3014d574
 FW_THUMB_FN fw_shell_add_node,        0x3012f8ac
 FW_THUMB_FN fw_shell_del_node,        0x3012f8b8
 FW_THUMB_FN update_log_printf,        0x3012f8c4
@@ -94,6 +97,10 @@ FW_THUMB_FN fw_geal_beep,             0x3021d2e0
 FW_THUMB_FN fw_geal_status_bar_init,  0x30208f78
 FW_THUMB_FN fw_geal_status_bar_exit,  0x30208f4a
 FW_THUMB_FN fw_geal_stage_get_submode,0x30207bfc
+FW_THUMB_FN fw_geal_set_submode,      0x302078b8
+FW_THUMB_FN fw_popup_tick,            0x302072ac
+FW_THUMB_FN fw_popup_on_event,        0x302081e0
+FW_THUMB_FN fw_popup_close,           0x3020723e
 FW_THUMB_FN fw_geal_reset_repeat,     0x302088fc
 FW_THUMB_FN fw_get_stage_ctx,         0x301483d8
 
@@ -130,12 +137,15 @@ FW_THUMB_FN fw_utf16_len,             0x3013999c
 /* ---- Playback (aud_ctrl_api.c) ---- */
 FW_THUMB_FN AudCtrlSetCodecClock,     0x30218ed4
 FW_THUMB_FN AudCtrlRenderFile,        0x3021903e
+FW_THUMB_FN AudCtrlRenderStream,      0x3021954c
 FW_THUMB_FN AudCtrlSetNotifyMbx,      0x302199a8
 FW_THUMB_FN AudCtrlRun,               0x30219c4a
 FW_THUMB_FN AudCtrlPause,             0x30219cc6
 FW_THUMB_FN AudCtrlStop,              0x30219d42
+FW_THUMB_FN AudCtrlPushPcmBuffer,     0x30219dbe
 FW_THUMB_FN AudCtrlSetPosition,       0x30219ec2
 FW_THUMB_FN AudCtrlGetPosition,       0x30219e96
+FW_THUMB_FN AudCtrlRelNotifyMsg,      0x30219ff8
 FW_THUMB_FN AudCtrlSetVolume,         0x3021a06c
 FW_THUMB_FN AudCtrlSetSpeed,          0x3021a11e
 FW_THUMB_FN AudCtrlCloseHandle,       0x30219838
@@ -163,3 +173,11 @@ FW_THUMB_FN TTS_SpeakUTF16,           0x30212fca
 FW_THUMB_FN TTS_SpeakUTF16_Alt,       0x3021305c
 FW_THUMB_FN TTS_SpeakUTF16_Force,     0x30213220
 FW_THUMB_FN TTS_Stop,                 0x302133f8
+FW_THUMB_FN fw_audio_stop_notify,     0x3013545a
+FW_THUMB_FN fw_tts_wait_busy_flag,    0x30159da0
+FW_THUMB_FN fw_get_headphone_flag,    0x301313d0
+FW_THUMB_FN fw_tts_route_audio,       0x301581f8
+FW_THUMB_FN fw_tts_get_volume,        0x301599f0
+FW_THUMB_FN fw_tts_get_speed,         0x301581c8
+FW_THUMB_FN fw_codec_set_dac_vol,     0x301605a8
+FW_THUMB_FN fw_tts_syscnt_release,    0x3015a22c

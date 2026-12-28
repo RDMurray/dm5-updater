@@ -798,6 +798,10 @@ void fmode_stage_on_enter(void) {
 
 void fmode_stage_on_exit(void) {
     fw_geal_stop_timer(1);
+    if (fw_geal_stage_get_submode() == 4) {
+        fw_popup_close();
+        fw_geal_set_submode(1);
+    }
     fmode_force_stop_media();
     fmode_play_flush_volume();
     fs_browser_save_config();
@@ -805,6 +809,22 @@ void fmode_stage_on_exit(void) {
 
 void fmode_stage_on_event(int16_t *ev) {
     if (!ev) return;
+
+    /* If a stock system popup (submode 4, SYSCNT bit 0x400 set by FUN_30207ecc) is active,
+     * route events through the stock popup lifecycle (mirroring FUN_301b7eba) so it cleanly
+     * closes (FUN_3020723e), clears SYSCNT bit 0x400 (which otherwise blocks power-off & USB),
+     * and restores normal Folder Mode submode 1.
+     */
+    if (fw_geal_stage_get_submode() == 4) {
+        if (fw_popup_tick(ev) > 0) {
+            fw_popup_on_event(ev);
+            return;
+        }
+        fw_popup_close();
+        fw_geal_set_submode(1);
+        render_screen();
+        return;
+    }
 
     /* Periodic 1 Hz stage timer (ev[0]==2, ev[1]==1): refresh status bar + poll media/SD */
     if (ev[0] == 2 && ev[1] == 1) {

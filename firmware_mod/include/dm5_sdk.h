@@ -122,6 +122,9 @@ extern int   tk_snd_mbx(int mbxid, void *pk_msg);
 extern int   tk_dly_tsk(int dlytim);
 extern int   tk_cre_mbx(void *pk_cmbx);
 extern int   tk_del_mbx(int mbxid);
+extern int   tk_ref_mbx(int mbxid, void *pk_rmbx);
+extern int   tk_ref_tsk(int tskid, void *pk_rtsk);
+extern int   tk_get_otm(void *pk_tim);
 
 extern void  fw_shell_add_node(ShellNode *node);
 extern void  fw_shell_del_node(ShellNode *node);
@@ -174,6 +177,10 @@ extern void  fw_geal_beep(int mask);
 extern void  fw_geal_status_bar_init(void);
 extern void  fw_geal_status_bar_exit(void);
 extern int   fw_geal_stage_get_submode(void);
+extern int   fw_geal_set_submode(int submode);
+extern int   fw_popup_tick(int16_t *ev);
+extern int   fw_popup_on_event(int16_t *ev);
+extern int   fw_popup_close(void);
 extern void  fw_geal_reset_repeat(void);
 extern int   fw_get_stage_ctx(int idx);
 
@@ -208,12 +215,15 @@ extern uint32_t fw_utf16_len(const uint16_t *s);
 
 extern int   AudCtrlSetCodecClock(int mode, uint32_t sr);
 extern int   AudCtrlRenderFile(const uint16_t *utf16_path, int notify_mbx, void *opts, void **out_handle);
+extern int   AudCtrlRenderStream(int notify_mbx, void *opts, void **out_handle);
 extern int   AudCtrlSetNotifyMbx(void *handle, int mbx_id);
 extern int   AudCtrlRun(void *handle);
 extern int   AudCtrlPause(void *handle);
 extern int   AudCtrlStop(void *handle);
+extern int   AudCtrlPushPcmBuffer(void *handle, void *pcm_pkt);
 extern int   AudCtrlSetPosition(void *handle, void *ctx, uint32_t lo, uint32_t hi);
 extern int   AudCtrlGetPosition(void *handle, uint64_t *out_ms);
+extern int   AudCtrlRelNotifyMsg(void *handle, void *msg);
 extern int   AudCtrlSetVolume(void *handle, uint32_t vol);
 extern int   AudCtrlSetSpeed(void *handle, int speed_pct);
 extern int   AudCtrlCloseHandle(void *handle);
@@ -239,6 +249,14 @@ extern int   TTS_SpeakUTF16(const uint16_t *utf16, int char_len);
 extern int   TTS_SpeakUTF16_Alt(const uint16_t *utf16, int char_len);
 extern int   TTS_SpeakUTF16_Force(const uint16_t *utf16, int char_len);
 extern int   TTS_Stop(void);
+extern void  fw_audio_stop_notify(void);
+extern int   fw_tts_wait_busy_flag(void);
+extern int   fw_get_headphone_flag(void);
+extern void  fw_tts_route_audio(void);
+extern int   fw_tts_get_volume(void);
+extern int   fw_tts_get_speed(void);
+extern void  fw_codec_set_dac_vol(uint32_t vol, int hp_flag);
+extern void  fw_tts_syscnt_release(void);
 
 /* ---- Overlay utility helpers (overlay_crt.c) ---- */
 void  *dm5_memset(void *dst, int c, size_t n);

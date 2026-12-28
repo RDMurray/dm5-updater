@@ -197,6 +197,11 @@ def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[st
         "hook_pic_on_event",
         "hook_pic_on_stage_msg",
         "hook_audenc_fopen",
+        "hook_tts_prepare",
+        "hook_tts_vocalizer_cb",
+        "hook_tts_wait_eos",
+        "hook_tts_teardown",
+        "hook_tts_stop_audctrl",
     ]
     link_cmd = [
         lld,
@@ -339,6 +344,56 @@ def build_mod_firmware(
         bytes.fromhex("8699022905d08699082902d08699092906d1"),
         bytes.fromhex("8599022905d08599082902d08599092906d1"),
         "FUN_30159dc6 TTS drain opcode bugfix (sp+#0x218 -> sp+#0x214)",
+    )
+
+    # 7. Low-latency streaming TTS pipeline (replaces OpenMAX full-utterance buffering & long sleeps):
+    #    - 0x3015a014: Shrink broker debounce delay tk_dly_tsk(150) -> tk_dly_tsk(20)
+    #    - FUN_3015b870 -> hook_tts_prepare (AudCtrlRenderStream + upstream callback, skips OMX.NEC.EL.SRC)
+    #    - FUN_3015a34e -> hook_tts_vocalizer_cb (streams 37.5 ms chunks directly to AudCtrl w/ instant abort)
+    #    - FUN_3015b6fc -> hook_tts_wait_eos (20 ms cancel poll instead of 600 ms)
+    #    - FUN_3015b69a -> hook_tts_teardown (fast teardown without OpenMAX)
+    #    - FUN_3015a23a -> hook_tts_stop_audctrl (fast stop without hardcoded 50 ms sleep)
+    apply_patch_checked(
+        sdram,
+        0x3015a014,
+        bytes.fromhex("9620"),
+        bytes.fromhex("1420"),
+        "FUN_30159dc6 TTS debounce delay 150ms -> 20ms",
+    )
+    apply_patch_checked(
+        sdram,
+        0x3015b870,
+        bytes.fromhex("70b5054600242846fef7dffc"),
+        encode_thumb_to_arm_jump(0x3015b870, syms["hook_tts_prepare"]),
+        "FUN_3015b870 -> hook_tts_prepare",
+    )
+    apply_patch_checked(
+        sdram,
+        0x3015a34e,
+        bytes.fromhex("ffb583b00c9e059d0698"),
+        encode_thumb_to_arm_jump(0x3015a34e, syms["hook_tts_vocalizer_cb"]),
+        "FUN_3015a34e -> hook_tts_vocalizer_cb",
+    )
+    apply_patch_checked(
+        sdram,
+        0x3015b6fc,
+        bytes.fromhex("f8b504460020009000250026"),
+        encode_thumb_to_arm_jump(0x3015b6fc, syms["hook_tts_wait_eos"]),
+        "FUN_3015b6fc -> hook_tts_wait_eos",
+    )
+    apply_patch_checked(
+        sdram,
+        0x3015b69a,
+        bytes.fromhex("30b591b0044600252046"),
+        encode_thumb_to_arm_jump(0x3015b69a, syms["hook_tts_teardown"]),
+        "FUN_3015b69a -> hook_tts_teardown",
+    )
+    apply_patch_checked(
+        sdram,
+        0x3015a23a,
+        bytes.fromhex("f8b5044600260025606b"),
+        encode_thumb_to_arm_jump(0x3015a23a, syms["hook_tts_stop_audctrl"]),
+        "FUN_3015a23a -> hook_tts_stop_audctrl",
     )
 
     # 3. Append ARM boot relocator + overlay binary after stock SDRAM image

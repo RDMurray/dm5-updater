@@ -157,6 +157,12 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertGreater(aud["peak"], 1500, "Nuance TTS should speak 'Folder Mode'")
             self.assertGreater(aud["rms"], 50.0)
 
+            # Verify streaming TTS pipeline stats (multiple chunks streamed before Vocalizer finishes)
+            tts_st = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
+            self.assertIn("ttsstats:", tts_st)
+            self.assertIn("abort=0", tts_st)
+            self.assertNotIn("chunks=0", tts_st)
+
             st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
             self.assertIn("hcur=7", st_txt)
 

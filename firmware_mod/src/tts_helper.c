@@ -24,6 +24,7 @@ void fmode_tts_speak_utf16(const uint16_t *text_w) {
     }
     size_t len = dm5_utf16_len(text_w);
     if (len > 250) len = 250;
+    fmode_tts_mark_enqueue();
     TTS_SpeakUTF16(text_w, (int)len);
 }
 
@@ -33,6 +34,7 @@ void fmode_tts_speak_ascii(const char *text) {
     }
     size_t len = dm5_ascii_to_utf16(g_tts_buf, 256, text);
     if (len == 0) return;
+    fmode_tts_mark_enqueue();
     TTS_SpeakUTF16(g_tts_buf, (int)len);
 }
 
@@ -49,5 +51,6 @@ void fmode_tts_speak_prefix_utf16(const char *prefix_ascii, const uint16_t *name
     }
     size_t len = dm5_utf16_len(g_tts_buf);
     if (len == 0) return;
+    fmode_tts_mark_enqueue();
     TTS_SpeakUTF16(g_tts_buf, (int)len);
 }

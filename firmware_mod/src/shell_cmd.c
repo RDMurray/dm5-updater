@@ -121,6 +121,7 @@ static void cmd_speak(int argc, char **argv) {
     }
     msg[pos] = '\0';
     size_t ulen = dm5_ascii_to_utf16(g_shell_path_w, 260, msg);
+    fmode_tts_mark_enqueue();
     int rc = TTS_SpeakUTF16(g_shell_path_w, (int)ulen);
     update_snprintf(g_shell_line, sizeof(g_shell_line), "fmode speak (%u chars) -> %d", (unsigned)ulen, rc);
     dm5_log_line(g_shell_line);
@@ -172,6 +173,11 @@ static int fmode_shell_handler(int argc, char **argv) {
         dm5_ascii_to_utf16(g_shell_path_w, 260, argv[2]);
         int rc = fmode_play_start(g_shell_path_w);
         update_snprintf(g_shell_line, sizeof(g_shell_line), "fmode play %s -> %d", argv[2], rc);
+        dm5_log_line(g_shell_line);
+        return 1;
+    }
+    if (dm5_strcmp(argv[1], "ttsstats") == 0) {
+        fmode_tts_format_stats(g_shell_line, sizeof(g_shell_line));
         dm5_log_line(g_shell_line);
         return 1;
     }

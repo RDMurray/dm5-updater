@@ -1,0 +1,787 @@
+#include "folder_mode.h"
+
+/* Stage 0x0E (PictureBrowser) native 10-row layout widget IDs (verified from 0x30c9cef8) */
+static const uint16_t g_row_labels[10] = {
+    0x3058, 0x3059, 0x305a, 0x305b, 0x305c,
+    0x305d, 0x305e, 0x305f, 0x3060, 0x3061
+};
+static const uint16_t g_row_icons[10][2] = {
+    { 0x51eb, 0x51f5 }, { 0x51ec, 0x51f6 }, { 0x51ed, 0x51f7 }, { 0x51ee, 0x51f8 }, { 0x51ef, 0x51f9 },
+    { 0x51f0, 0x51fa }, { 0x51f1, 0x51fb }, { 0x51f2, 0x51fc }, { 0x51f3, 0x51fd }, { 0x51f4, 0x51fe },
+};
+
+static FolderModeState g_state = FMODE_STATE_BROWSE;
+static int             g_browse_cursor = 0;
+static int             g_delete_target_idx = -1;
+static int             g_ctx_from_playback = 0;
+static uint16_t        g_active_file_path_w[FMODE_MAX_PATH];
+static uint16_t        g_active_file_name_w[FMODE_MAX_NAME];
+
+/* Static UI scratch buffers in .bss */
+static uint16_t        g_hdr_buf_w[160];
+static uint16_t        g_row_buf_w[10][128];
+static char            g_msg_buf[160];
+
+/* Context Menu items */
+static const char *g_browse_ctx_items[4] = {
+    "New Folder",
+    "Switch Drive",
+    "Storage Info",
+    "Cancel",
+};
+static const char *g_play_ctx_items[2] = {
+    "File Info",
+    "Cancel",
+};
+
+FolderModeState fmode_get_state(void) {
+    return g_state;
+}
+
+static void stage_redraw_commit(void) {
+    int16_t *layer_info = (int16_t *)fw_geal_get_layer_info(0x17);
+    if (layer_info) {
+        fw_trgt_redraw(layer_info[3]);
+    }
+    fw_trgt_redraw(0);
+}
+
+static void set_header_utf16(const uint16_t *text_w) {
+    int enc = fw_geal_get_text_enc();
+    dm5_utf16_copy(g_hdr_buf_w, 158, text_w);
+    fw_geal_set_label_enc(DM5_PICT_HEADER_WIDGET, enc);
+    fw_geal_norm_text(g_hdr_buf_w, g_hdr_buf_w, enc);
+    fw_geal_set_label_align(DM5_PICT_HEADER_WIDGET, 4);
+    fw_geal_set_label_utf16(DM5_PICT_HEADER_WIDGET, g_hdr_buf_w);
+    fw_geal_set_label_color(DM5_PICT_HEADER_WIDGET, fw_geal_get_theme_color(2), 1);
+}
+
+static void set_header_ascii(const char *text) {
+    dm5_ascii_to_utf16(g_hdr_buf_w, 158, text);
+    set_header_utf16(g_hdr_buf_w);
+}
+
+static void update_softkeys(void) {
+    if (g_state == FMODE_STATE_BROWSE) {
+        fw_geal_set_softkey_strid(DM5_SOFTKEY_F1, DM5_STR_SOFTKEY_HOME);
+        fw_geal_set_softkey_strid(DM5_SOFTKEY_F2, DM5_STR_SOFTKEY_ERASE);
+        fw_geal_set_softkey_strid(DM5_SOFTKEY_F3, DM5_STR_SOFTKEY_MENU);
+        fw_geal_widget_show(DM5_SOFTKEY_F1, 3);
+        if (fs_browser_depth() > 0 && fs_browser_count() > 0) {
+            fw_geal_widget_show(DM5_SOFTKEY_F2, 3);
+        } else {
+            fw_geal_widget_hide(DM5_SOFTKEY_F2, 2);
+        }
+        fw_geal_widget_show(DM5_SOFTKEY_F3, 3);
+    } else if (g_state == FMODE_STATE_PLAYING || g_state == FMODE_STATE_PLAY_PAUSED ||
+               g_state == FMODE_STATE_PLAY_STOPPED) {
+        fw_geal_set_softkey_strid(DM5_SOFTKEY_F1, DM5_STR_SOFTKEY_LIST);
+        fw_geal_set_softkey_strid(DM5_SOFTKEY_F2, DM5_STR_SOFTKEY_ERASE);
+        fw_geal_set_softkey_strid(DM5_SOFTKEY_F3, DM5_STR_SOFTKEY_MENU);
+        fw_geal_widget_show(DM5_SOFTKEY_F1, 3);
+        if (g_state == FMODE_STATE_PLAY_STOPPED) {
+            fw_geal_widget_show(DM5_SOFTKEY_F2, 3);
+        } else {
+            fw_geal_widget_hide(DM5_SOFTKEY_F2, 2);
+        }
+        fw_geal_widget_show(DM5_SOFTKEY_F3, 3);
+    } else {
+        fw_geal_widget_hide(DM5_SOFTKEY_F1, 2);
+        fw_geal_widget_hide(DM5_SOFTKEY_F2, 2);
+        fw_geal_widget_hide(DM5_SOFTKEY_F3, 2);
+    }
+}
+
+static void configure_list_widget(int count, int cursor) {
+    fw_geal_list_clear(DM5_PICT_LIST_WIDGET);
+    fw_geal_set_list_color(DM5_PICT_LIST_WIDGET, fw_geal_get_theme_color(6), 1);
+    for (int i = 0; i < count; i++) {
+        fw_geal_list_add_item(DM5_PICT_LIST_WIDGET);
+    }
+    int vis = (count < 10) ? count : 10;
+    for (int i = 0; i < vis; i++) {
+        fw_geal_widget_show(g_row_labels[i], 2);
+        fw_geal_widget_hide(g_row_icons[i][0], 2);
+        fw_geal_widget_hide(g_row_icons[i][1], 2);
+    }
+    for (int i = vis; i < 10; i++) {
+        fw_geal_widget_hide(g_row_labels[i], 2);
+        fw_geal_widget_hide(g_row_icons[i][0], 2);
+        fw_geal_widget_hide(g_row_icons[i][1], 2);
+    }
+    if (count > 0) {
+        if (cursor < 0) cursor = 0;
+        if (cursor >= count) cursor = count - 1;
+        fw_geal_list_set_cursor(DM5_PICT_LIST_WIDGET, cursor);
+        int top = (cursor >= 10) ? (cursor - 9) : 0;
+        fw_geal_list_set_top(DM5_PICT_LIST_WIDGET, top);
+    }
+}
+
+static void render_row(int row, const uint16_t *text_w, int selected, int show_folder_icon) {
+    int enc = fw_geal_get_text_enc();
+    uint16_t lbl = g_row_labels[row];
+    g_row_buf_w[row][0] = 0;
+    if (show_folder_icon) {
+        dm5_utf16_append_ascii(g_row_buf_w[row], 126, "[DIR] ");
+    }
+    dm5_utf16_append(g_row_buf_w[row], 126, text_w);
+    fw_geal_set_label_scroll(lbl, 0);
+    fw_geal_set_label_enc(lbl, enc);
+    fw_geal_norm_text(g_row_buf_w[row], g_row_buf_w[row], enc);
+    fw_geal_set_label_utf16(lbl, g_row_buf_w[row]);
+    fw_geal_set_label_color(lbl, fw_geal_get_theme_color(selected ? 5 : 3), 1);
+
+    fw_geal_widget_hide(g_row_icons[row][0], 2);
+    fw_geal_widget_hide(g_row_icons[row][1], 2);
+}
+
+static void render_screen(void) {
+    update_softkeys();
+
+    if (g_state == FMODE_STATE_BROWSE) {
+        if (fs_browser_depth() == 0) {
+            set_header_ascii("Folder Mode");
+        } else {
+            set_header_utf16(fs_browser_cur_dir_w());
+        }
+
+        int count = fs_browser_count();
+        if (count == 0) {
+            configure_list_widget(1, 0);
+            uint16_t empty_w[32];
+            dm5_ascii_to_utf16(empty_w, 32, "(Empty folder)");
+            render_row(0, empty_w, 0, 0);
+        } else {
+            int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+            int top = fw_geal_list_get_top(DM5_PICT_LIST_WIDGET);
+            int vis = (count < 10) ? count : 10;
+            for (int r = 0; r < vis; r++) {
+                int idx = top + r;
+                const FolderEntry *e = fs_browser_entry(idx);
+                if (!e) break;
+                render_row(r, e->name_w, idx == cur, e->is_dir);
+            }
+        }
+    } else if (g_state == FMODE_STATE_CONTEXT_MENU) {
+        set_header_ascii("Context Menu");
+        int count = g_ctx_from_playback ? 2 : 4;
+        const char **items = g_ctx_from_playback ? g_play_ctx_items : g_browse_ctx_items;
+        int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+        for (int r = 0; r < count; r++) {
+            uint16_t tmp[48];
+            dm5_ascii_to_utf16(tmp, 48, items[r]);
+            render_row(r, tmp, r == cur, 0);
+        }
+    } else if (g_state == FMODE_STATE_CONFIRM_DELETE) {
+        set_header_ascii("Confirm Erase");
+        const FolderEntry *e = fs_browser_entry(g_delete_target_idx);
+        uint16_t line0[128], line1[48], line2[48];
+        if (e) {
+            dm5_ascii_to_utf16(line0, 128, "Erase: ");
+            dm5_utf16_append(line0, 128, e->name_w);
+        } else {
+            dm5_ascii_to_utf16(line0, 128, "Erase selected item?");
+        }
+        dm5_ascii_to_utf16(line1, 48, "OK = Erase");
+        dm5_ascii_to_utf16(line2, 48, "STOP = Cancel");
+        render_row(0, line0, 0, 0);
+        render_row(1, line1, 1, 0);
+        render_row(2, line2, 0, 0);
+    } else if (g_state == FMODE_STATE_PLAYING || g_state == FMODE_STATE_PLAY_PAUSED ||
+               g_state == FMODE_STATE_PLAY_STOPPED) {
+        uint32_t sec = fmode_play_elapsed_sec();
+        const char *tag = (g_state == FMODE_STATE_PLAYING) ? "PLAY" :
+                          (g_state == FMODE_STATE_PLAY_PAUSED) ? "PAUSE" : "STOP";
+        update_snprintf(g_msg_buf, sizeof(g_msg_buf), "%s %02u:%02u",
+                        tag, (unsigned)(sec / 60u), (unsigned)(sec % 60u));
+        set_header_ascii(g_msg_buf);
+        uint16_t hint[64];
+        render_row(0, g_active_file_name_w, 1, 0);
+        dm5_ascii_to_utf16(hint, 64, "OK:Play/Pause  L/R:Seek");
+        render_row(1, hint, 0, 0);
+        dm5_ascii_to_utf16(hint, 64, "STOP:Stop  F1:List");
+        render_row(2, hint, 0, 0);
+    } else if (g_state == FMODE_STATE_RECORDING || g_state == FMODE_STATE_REC_PAUSED) {
+        uint32_t sec = fmode_rec_elapsed_sec();
+        const char *tag = (g_state == FMODE_STATE_RECORDING) ? "REC" : "REC PAUSE";
+        update_snprintf(g_msg_buf, sizeof(g_msg_buf), "%s %02u:%02u",
+                        tag, (unsigned)(sec / 60u), (unsigned)(sec % 60u));
+        set_header_ascii(g_msg_buf);
+        uint16_t hint[64];
+        render_row(0, fs_browser_cur_dir_w(), 1, 1);
+        dm5_ascii_to_utf16(hint, 64, "REC:Pause/Resume");
+        render_row(1, hint, 0, 0);
+        dm5_ascii_to_utf16(hint, 64, "STOP:Save & Stop");
+        render_row(2, hint, 0, 0);
+    }
+
+    stage_redraw_commit();
+}
+
+static void announce_focused_browse_item(void) {
+    int count = fs_browser_count();
+    if (count == 0) {
+        fmode_tts_speak_ascii("Empty folder");
+        return;
+    }
+    int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+    const FolderEntry *e = fs_browser_entry(cur);
+    if (!e) return;
+    if (e->is_drive) {
+        fmode_tts_speak_utf16(e->name_w);
+    } else if (e->is_dir) {
+        fmode_tts_speak_prefix_utf16("Folder ", e->name_w);
+    } else {
+        fmode_tts_speak_utf16(e->name_w);
+    }
+}
+
+static void enter_browse_state(int target_cursor, int announce_dir) {
+    g_state = FMODE_STATE_BROWSE;
+    int count = fs_browser_count();
+    if (count > 0) {
+        if (target_cursor < 0) target_cursor = 0;
+        if (target_cursor >= count) target_cursor = count - 1;
+        g_browse_cursor = target_cursor;
+        configure_list_widget(count, target_cursor);
+    } else {
+        g_browse_cursor = 0;
+        configure_list_widget(1, 0);
+    }
+    render_screen();
+
+    if (announce_dir) {
+        if (fs_browser_depth() == 0) {
+            fmode_tts_speak_ascii("Folder Mode");
+        } else if (count == 0) {
+            fmode_tts_speak_ascii("Empty folder");
+        } else {
+            announce_focused_browse_item();
+        }
+    }
+}
+
+static void return_to_main_menu(void) {
+    fmode_force_stop_media();
+    fs_browser_save_config();
+    g_folder_mode_active = 0;
+    g_returning_from_folder_mode = 1;
+    fw_geal_beep(8);
+    int ctx = fw_get_stage_ctx(7);
+    fw_change_stage_wrap(ctx, DM5_STAGE_HOME, 1);
+}
+
+void fmode_force_stop_media(void) {
+    if (fmode_play_is_active()) {
+        fmode_play_stop();
+    }
+    if (fmode_rec_is_active()) {
+        uint16_t dummy[32];
+        fmode_rec_stop(dummy, 32);
+    }
+    dm5_set_led(DM5_LED_PLAY_PIN, 0);
+    dm5_set_led(DM5_LED_REC_PIN, 0);
+}
+
+static void open_context_menu(int from_playback) {
+    g_ctx_from_playback = from_playback;
+    g_state = FMODE_STATE_CONTEXT_MENU;
+    int count = from_playback ? 2 : 4;
+    configure_list_widget(count, 0);
+    render_screen();
+    fmode_tts_speak_ascii(from_playback ? g_play_ctx_items[0] : g_browse_ctx_items[0]);
+}
+
+static void open_delete_confirm(int target_idx) {
+    const FolderEntry *e = fs_browser_entry(target_idx);
+    if (fs_browser_depth() == 0 || !e || e->is_drive) {
+        fw_geal_beep(0x800);
+        fmode_tts_speak_ascii("Cannot erase drive");
+        return;
+    }
+    g_delete_target_idx = target_idx;
+    g_state = FMODE_STATE_CONFIRM_DELETE;
+    configure_list_widget(3, 1);
+    render_screen();
+    fmode_tts_speak_prefix_utf16("Erase ", e->name_w);
+}
+
+static void start_playback_for_entry(int idx) {
+    const FolderEntry *e = fs_browser_entry(idx);
+    if (!e || e->is_dir) return;
+    if (fs_browser_build_entry_path_w(idx, g_active_file_path_w, FMODE_MAX_PATH) != 0) {
+        return;
+    }
+    dm5_utf16_copy(g_active_file_name_w, FMODE_MAX_NAME, e->name_w);
+    g_browse_cursor = idx;
+
+    int rc = fmode_play_start(g_active_file_path_w);
+    if (rc != 0) {
+        fw_geal_beep(0x800);
+        fmode_tts_speak_ascii("Playback error");
+        return;
+    }
+    g_state = FMODE_STATE_PLAYING;
+    configure_list_widget(3, 0);
+    render_screen();
+}
+
+static void start_recording_here(void) {
+    if (fs_browser_depth() == 0) {
+        fw_geal_beep(0x800);
+        fmode_tts_speak_ascii("Select a folder first");
+        return;
+    }
+    int rc = fmode_rec_start(
+        fs_browser_cur_dir_w(),
+        fs_browser_cur_dir_83(),
+        fs_browser_drive_letter(),
+        g_msg_buf,
+        sizeof(g_msg_buf));
+    if (rc != 0) {
+        fw_geal_beep(0x800);
+        fmode_tts_speak_ascii(g_msg_buf[0] ? g_msg_buf : "Recording error");
+        return;
+    }
+    g_state = FMODE_STATE_RECORDING;
+    configure_list_widget(3, 0);
+    render_screen();
+}
+
+static void handle_browse_key(uint16_t key, int16_t *ev) {
+    int count = fs_browser_count();
+    switch (key) {
+    case DM5_KEY_UP:
+    case DM5_KEY_UP_REP:
+        if (count > 0) {
+            fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 1);
+            g_browse_cursor = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+            fw_geal_beep(1);
+            render_screen();
+            announce_focused_browse_item();
+        }
+        return;
+
+    case DM5_KEY_DOWN:
+    case DM5_KEY_DOWN_REP:
+        if (count > 0) {
+            fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 2);
+            g_browse_cursor = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+            fw_geal_beep(1);
+            render_screen();
+            announce_focused_browse_item();
+        }
+        return;
+
+    case DM5_KEY_OK:
+    case DM5_KEY_RIGHT:
+        if (count > 0) {
+            int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+            const FolderEntry *e = fs_browser_entry(cur);
+            if (e && e->is_dir) {
+                fw_geal_beep(2);
+                if (fs_browser_enter_index(cur) == 0) {
+                    enter_browse_state(0, 1);
+                }
+            } else if (e) {
+                fw_geal_beep(2);
+                start_playback_for_entry(cur);
+            }
+        }
+        return;
+
+    case DM5_KEY_LEFT:
+    case DM5_KEY_STOP: {
+        int prev_cur = 0;
+        if (fs_browser_go_up(&prev_cur) == 0) {
+            fw_geal_beep(8);
+            enter_browse_state(prev_cur, 1);
+        } else {
+            return_to_main_menu();
+        }
+        return;
+    }
+
+    case DM5_KEY_F1:
+        /* Native Recorder parity: F1 returns directly to Main Menu */
+        return_to_main_menu();
+        return;
+
+    case DM5_KEY_F2:
+        /* Native Recorder parity: F2 = Erase */
+        if (count > 0) {
+            open_delete_confirm(fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET));
+        }
+        return;
+
+    case DM5_KEY_F3:
+        /* Native Recorder parity: F3 = Context Menu */
+        fw_geal_beep(4);
+        open_context_menu(0);
+        return;
+
+    case DM5_KEY_REC:
+        start_recording_here();
+        return;
+
+    default:
+        fw_default_sys_event(ev);
+        return;
+    }
+}
+
+static void handle_context_menu_key(uint16_t key, int16_t *ev) {
+    int count = g_ctx_from_playback ? 2 : 4;
+    const char **items = g_ctx_from_playback ? g_play_ctx_items : g_browse_ctx_items;
+
+    switch (key) {
+    case DM5_KEY_UP:
+    case DM5_KEY_UP_REP:
+        fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 1);
+        render_screen();
+        fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+        return;
+
+    case DM5_KEY_DOWN:
+    case DM5_KEY_DOWN_REP:
+        fw_geal_list_move_cursor(DM5_PICT_LIST_WIDGET, 2);
+        render_screen();
+        fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+        return;
+
+    case DM5_KEY_OK:
+    case DM5_KEY_RIGHT: {
+        int sel = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+        fw_geal_beep(2);
+        if (g_ctx_from_playback) {
+            g_state = fmode_play_is_active()
+                          ? (fmode_play_is_paused() ? FMODE_STATE_PLAY_PAUSED : FMODE_STATE_PLAYING)
+                          : FMODE_STATE_PLAY_STOPPED;
+            configure_list_widget(3, 0);
+            render_screen();
+            if (sel == 0) {
+                fmode_tts_speak_utf16(g_active_file_name_w);
+            }
+            return;
+        }
+        /* Browse Context Menu actions */
+        if (sel == 0) {
+            /* New Folder */
+            if (fs_browser_depth() == 0) {
+                enter_browse_state(g_browse_cursor, 0);
+                fmode_tts_speak_ascii("Select a drive first");
+            } else {
+                uint16_t new_name[32];
+                int new_idx = 0;
+                if (fs_browser_create_new_folder(new_name, 32, &new_idx) == 0) {
+                    enter_browse_state(new_idx, 0);
+                    fmode_tts_speak_prefix_utf16("Created folder ", new_name);
+                } else {
+                    enter_browse_state(g_browse_cursor, 0);
+                    fmode_tts_speak_ascii("Create folder failed");
+                }
+            }
+        } else if (sel == 1) {
+            /* Switch Drive */
+            fs_browser_go_drive_picker();
+            enter_browse_state(0, 1);
+        } else if (sel == 2) {
+            /* Storage Info */
+            fs_browser_format_storage_info(g_msg_buf, sizeof(g_msg_buf));
+            enter_browse_state(g_browse_cursor, 0);
+            fmode_tts_speak_ascii(g_msg_buf);
+        } else {
+            /* Cancel */
+            enter_browse_state(g_browse_cursor, 0);
+            fmode_tts_speak_ascii("Cancelled");
+        }
+        return;
+    }
+
+    case DM5_KEY_STOP:
+    case DM5_KEY_LEFT:
+    case DM5_KEY_F3:
+        fw_geal_beep(8);
+        if (g_ctx_from_playback) {
+            g_state = fmode_play_is_active()
+                          ? (fmode_play_is_paused() ? FMODE_STATE_PLAY_PAUSED : FMODE_STATE_PLAYING)
+                          : FMODE_STATE_PLAY_STOPPED;
+            configure_list_widget(3, 0);
+            render_screen();
+        } else {
+            enter_browse_state(g_browse_cursor, 0);
+            fmode_tts_speak_ascii("Cancelled");
+        }
+        return;
+
+    default:
+        (void)count;
+        fw_default_sys_event(ev);
+        return;
+    }
+}
+
+static void handle_confirm_delete_key(uint16_t key, int16_t *ev) {
+    if (key == DM5_KEY_OK) {
+        int rc = fs_browser_delete_entry(g_delete_target_idx, g_msg_buf, sizeof(g_msg_buf));
+        int next_cur = g_delete_target_idx;
+        if (next_cur >= fs_browser_count() && next_cur > 0) next_cur--;
+        enter_browse_state(next_cur, 0);
+        if (rc == 0) {
+            fw_geal_beep(2);
+            fmode_tts_speak_ascii("Erased");
+        } else {
+            fw_geal_beep(0x800);
+            fmode_tts_speak_ascii(g_msg_buf);
+        }
+        return;
+    }
+    if (key == DM5_KEY_STOP || key == DM5_KEY_LEFT || key == DM5_KEY_F1 || key == DM5_KEY_F2) {
+        fw_geal_beep(8);
+        enter_browse_state(g_browse_cursor, 0);
+        fmode_tts_speak_ascii("Cancelled");
+        return;
+    }
+    fw_default_sys_event(ev);
+}
+
+static void handle_playback_key(uint16_t key, int16_t *ev) {
+    switch (key) {
+    case DM5_KEY_F1:
+        /* Native Recorder parity: F1 goes back to file list */
+        if (fmode_play_is_active()) {
+            fmode_play_stop();
+        }
+        fw_geal_beep(8);
+        enter_browse_state(g_browse_cursor, 1);
+        return;
+
+    case DM5_KEY_OK:
+        if (g_state == FMODE_STATE_PLAY_STOPPED) {
+            if (fmode_play_start(g_active_file_path_w) == 0) {
+                g_state = FMODE_STATE_PLAYING;
+                render_screen();
+            }
+        } else {
+            fmode_play_toggle_pause();
+            g_state = fmode_play_is_paused() ? FMODE_STATE_PLAY_PAUSED : FMODE_STATE_PLAYING;
+            render_screen();
+            if (g_state == FMODE_STATE_PLAY_PAUSED) {
+                fmode_tts_speak_ascii("Paused");
+            }
+        }
+        return;
+
+    case DM5_KEY_STOP:
+        if (fmode_play_is_active()) {
+            fmode_play_stop();
+        }
+        g_state = FMODE_STATE_PLAY_STOPPED;
+        fw_geal_beep(8);
+        render_screen();
+        fmode_tts_speak_ascii("Stopped");
+        return;
+
+    case DM5_KEY_LEFT:
+        if (fmode_play_is_active()) {
+            fmode_play_seek_delta_ms(-5000);
+            render_screen();
+        }
+        return;
+
+    case DM5_KEY_RIGHT:
+        if (fmode_play_is_active()) {
+            fmode_play_seek_delta_ms(10000);
+            render_screen();
+        }
+        return;
+
+    case DM5_KEY_F2:
+        if (g_state == FMODE_STATE_PLAY_STOPPED) {
+            open_delete_confirm(g_browse_cursor);
+        }
+        return;
+
+    case DM5_KEY_F3:
+        fw_geal_beep(4);
+        open_context_menu(1);
+        return;
+
+    default:
+        /* Volume / system events fall through cleanly */
+        fw_default_sys_event(ev);
+        return;
+    }
+}
+
+static void handle_recording_key(uint16_t key, int16_t *ev) {
+    switch (key) {
+    case DM5_KEY_REC:
+        fmode_rec_toggle_pause();
+        g_state = fmode_rec_is_paused() ? FMODE_STATE_REC_PAUSED : FMODE_STATE_RECORDING;
+        render_screen();
+        return;
+
+    case DM5_KEY_STOP: {
+        uint16_t saved_name[FMODE_MAX_NAME];
+        saved_name[0] = 0;
+        fmode_rec_stop(saved_name, FMODE_MAX_NAME);
+        fs_browser_refresh();
+        int idx = (saved_name[0] != 0) ? fs_browser_find_name(saved_name) : g_browse_cursor;
+        if (idx < 0) idx = 0;
+        enter_browse_state(idx, 0);
+        fmode_tts_speak_ascii("Recording saved");
+        return;
+    }
+
+    default:
+        /* Block accidental navigation keys while recording; allow critical system events */
+        if (ev && ev[0] != DM5_EV_KEY) {
+            fmode_force_stop_media();
+            fw_default_sys_event(ev);
+        }
+        return;
+    }
+}
+
+/* ---- Stage 0x0E Callbacks ---- */
+void fmode_stage_on_enter(void) {
+    fw_geal_status_bar_init();
+    fs_browser_init();
+    enter_browse_state(0, 1);
+    fw_geal_set_timer(1, 1000); /* 1 Hz timer for elapsed time / EOF / SD poll */
+}
+
+void fmode_stage_on_exit(void) {
+    fw_geal_stop_timer(1);
+    fmode_force_stop_media();
+    fs_browser_save_config();
+}
+
+void fmode_stage_on_event(int16_t *ev) {
+    if (!ev) return;
+
+    /* Periodic 1 Hz stage timer (ev[0]==2, ev[1]==1): refresh status bar + poll media/SD */
+    if (ev[0] == 2 && ev[1] == 1) {
+        if (fs_browser_drive_letter() == 'D' && !fs_is_sd_mounted()) {
+            fmode_force_stop_media();
+            fs_browser_go_drive_picker();
+            enter_browse_state(0, 0);
+            fmode_tts_speak_ascii("SD card removed");
+            return;
+        }
+        if (g_state == FMODE_STATE_PLAYING || g_state == FMODE_STATE_PLAY_PAUSED) {
+            fmode_play_poll_tick();
+            if (!fmode_play_is_active()) {
+                g_state = FMODE_STATE_PLAY_STOPPED;
+                fmode_tts_speak_ascii("Finished");
+            }
+            render_screen();
+        } else if (g_state == FMODE_STATE_RECORDING || g_state == FMODE_STATE_REC_PAUSED) {
+            fmode_rec_poll_tick();
+            render_screen();
+        }
+        fw_default_sys_event(ev);
+        return;
+    }
+
+    /* Check SD card removal event (0x39 / 0x3B with payload 0) */
+    if (ev[0] == DM5_EV_KEY && (ev[1] == DM5_EV_SD_CHANGED_1 || ev[1] == DM5_EV_SD_CHANGED_2)) {
+        if (fs_browser_drive_letter() == 'D' && !fs_is_sd_mounted()) {
+            fmode_force_stop_media();
+            fs_browser_go_drive_picker();
+            enter_browse_state(0, 0);
+            fmode_tts_speak_ascii("SD card removed");
+            return;
+        }
+        if (fs_browser_depth() == 0) {
+            fs_browser_refresh();
+            enter_browse_state(0, 0);
+        }
+        return;
+    }
+
+    /* Non-key system event (USB attach, low battery, power off, etc.) */
+    if (ev[0] != DM5_EV_KEY) {
+        if (fmode_rec_is_active() || fmode_play_is_active()) {
+            fmode_force_stop_media();
+        }
+        fw_default_sys_event(ev);
+        return;
+    }
+
+    uint16_t key = (uint16_t)ev[1];
+    switch (g_state) {
+    case FMODE_STATE_BROWSE:         handle_browse_key(key, ev); break;
+    case FMODE_STATE_CONTEXT_MENU:   handle_context_menu_key(key, ev); break;
+    case FMODE_STATE_CONFIRM_DELETE: handle_confirm_delete_key(key, ev); break;
+    case FMODE_STATE_PLAYING:
+    case FMODE_STATE_PLAY_PAUSED:
+    case FMODE_STATE_PLAY_STOPPED:   handle_playback_key(key, ev); break;
+    case FMODE_STATE_RECORDING:
+    case FMODE_STATE_REC_PAUSED:     handle_recording_key(key, ev); break;
+    }
+}
+
+int fmode_stage_on_stage_msg(int msg, int a1, int a2, int a3) {
+    (void)a1; (void)a2; (void)a3;
+    if (msg == 1) {
+        /* Periodic 1 Hz stage timer */
+        if (fs_browser_drive_letter() == 'D' && !fs_is_sd_mounted()) {
+            fmode_force_stop_media();
+            fs_browser_go_drive_picker();
+            enter_browse_state(0, 0);
+            fmode_tts_speak_ascii("SD card removed");
+            return 0;
+        }
+        if (g_state == FMODE_STATE_PLAYING || g_state == FMODE_STATE_PLAY_PAUSED) {
+            fmode_play_poll_tick();
+            if (!fmode_play_is_active()) {
+                g_state = FMODE_STATE_PLAY_STOPPED;
+                fmode_tts_speak_ascii("Finished");
+            }
+            render_screen();
+        } else if (g_state == FMODE_STATE_RECORDING || g_state == FMODE_STATE_REC_PAUSED) {
+            fmode_rec_poll_tick();
+            render_screen();
+        }
+    }
+    return 0;
+}
+
+/* ---- Stage 0x0E Callback Wrappers installed at 0x30c9cef8 ---- */
+__attribute__((used))
+void hook_pic_on_enter(void) {
+    if (g_folder_mode_active) {
+        fmode_stage_on_enter();
+    } else {
+        fw_pic_on_enter();
+    }
+}
+
+__attribute__((used))
+void hook_pic_on_exit(void) {
+    if (g_folder_mode_active) {
+        fmode_stage_on_exit();
+    } else {
+        fw_pic_on_exit();
+    }
+}
+
+__attribute__((used))
+void hook_pic_on_event(int16_t *ev) {
+    if (g_folder_mode_active) {
+        fmode_stage_on_event(ev);
+    } else {
+        fw_pic_on_event(ev);
+    }
+}
+
+__attribute__((used))
+int hook_pic_on_stage_msg(int msg, int a1, int a2, int a3) {
+    if (g_folder_mode_active) {
+        return fmode_stage_on_stage_msg(msg, a1, a2, a3);
+    }
+    return fw_pic_on_stage_msg(msg, a1, a2, a3);
+}

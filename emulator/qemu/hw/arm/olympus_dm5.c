@@ -236,7 +236,9 @@ typedef struct DM5State {
     int dvm_out_tail;
     int dvm_out_count;
 
-    /* EM1-D512 SDHI / eMMC controllers: ch0=0x50050000 (IRQ 5), ch1=0x50090000 (IRQ 29) */
+    /* EM1-D512 SDHI / eMMC controllers: ch0=0x50050000 (IRQ 5, microSD), ch1=0x50090000 (IRQ 29, eMMC) */
+    BlockBackend *sd_blk;
+    uint32_t sd_total_sectors;
     BlockBackend *emmc_blk;
     uint32_t emmc_total_sectors;
     uint8_t *fw_buf;
@@ -1339,7 +1341,12 @@ static void dm5_apb_write(void *opaque, hwaddr offset, uint64_t value, unsigned 
             bool is_read = (val & 0x100U) != 0;
             uint32_t key = ((uint32_t)ch << 8) | reg_addr;
             if (is_read) {
-                s->spi_rx[ch] = GPOINTER_TO_UINT(g_hash_table_lookup(s->spi_regs, GUINT_TO_POINTER(key)));
+                uint32_t rv = GPOINTER_TO_UINT(g_hash_table_lookup(s->spi_regs, GUINT_TO_POINTER(key)));
+                if (ch == 0 && reg_addr == 4U) {
+                    /* sbprc reg 4 bit 0 is live active-low microSD Card Detect (0=inserted, 1=absent) */
+                    rv = (rv & ~1U) | (s->sdhi[0].present ? 0U : 1U);
+                }
+                s->spi_rx[ch] = rv;
             } else {
                 g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER(key), GUINT_TO_POINTER(val & 0xFFU));
                 s->spi_rx[ch] = val & 0xFFU;
@@ -1396,9 +1403,10 @@ static void dm5_sdhi_set_resp128(DM5State *s, int ch, const uint8_t b[16])
 
 static void dm5_sdhi_load_block(DM5State *s, int ch)
 {
+    BlockBackend *blk = (ch == 1) ? s->emmc_blk : s->sd_blk;
     memset(s->sdhi[ch].blk_buf, 0, sizeof(s->sdhi[ch].blk_buf));
-    if (s->sdhi[ch].xfer_kind == 0 && ch == 1 && s->emmc_blk) {
-        if (blk_pread(s->emmc_blk, (int64_t)s->sdhi[ch].cur_lba * 512, 512,
+    if (s->sdhi[ch].xfer_kind == 0 && blk) {
+        if (blk_pread(blk, (int64_t)s->sdhi[ch].cur_lba * 512, 512,
                       s->sdhi[ch].blk_buf, 0) < 0) {
             memset(s->sdhi[ch].blk_buf, 0, 512);
         }
@@ -1427,6 +1435,14 @@ static void dm5_sdhi_load_block(DM5State *s, int ch)
         for (size_t i = 0; i < 64; i++) {
             s->sdhi[ch].blk_buf[i] = (uint8_t)(~s->sdhi[ch].bustest_buf[i]);
         }
+    } else if (s->sdhi[ch].xfer_kind == 4) {
+        /* SD ACMD51 SCR (8 bytes): SD Spec v2.0, 1-bit & 4-bit bus widths */
+        s->sdhi[ch].blk_buf[0] = 0x02;
+        s->sdhi[ch].blk_buf[1] = 0x35;
+    } else if (s->sdhi[ch].xfer_kind == 5) {
+        /* SD CMD6 SWITCH_FUNC status (64 bytes): group 1 default/high-speed supported */
+        s->sdhi[ch].blk_buf[1] = 0x64;
+        s->sdhi[ch].blk_buf[13] = 0x03;
     }
     s->sdhi[ch].buf_pos = 0;
     s->sdhi[ch].buf_len = s->sdhi[ch].blk_size ? s->sdhi[ch].blk_size : 512;
@@ -1437,8 +1453,9 @@ static void dm5_sdhi_load_block(DM5State *s, int ch)
 
 static void dm5_sdhi_commit_block(DM5State *s, int ch)
 {
-    if (s->sdhi[ch].xfer_kind == 0 && ch == 1 && s->emmc_blk) {
-        blk_pwrite(s->emmc_blk, (int64_t)s->sdhi[ch].cur_lba * 512, 512,
+    BlockBackend *blk = (ch == 1) ? s->emmc_blk : s->sd_blk;
+    if (s->sdhi[ch].xfer_kind == 0 && blk) {
+        blk_pwrite(blk, (int64_t)s->sdhi[ch].cur_lba * 512, 512,
                    s->sdhi[ch].blk_buf, 0);
     } else if (s->sdhi[ch].xfer_kind == 2) {
         memcpy(s->sdhi[ch].bustest_buf, s->sdhi[ch].blk_buf, 64);
@@ -1471,6 +1488,46 @@ static void dm5_sdhi_exec_cmd(DM5State *s, int ch, uint16_t cmd_reg)
     }
 
     if (is_app) {
+        if (ch == 0) {
+            /* microSD (SDHC) ACMD handling */
+            switch (cmd) {
+            case 6:  /* ACMD6 SET_BUS_WIDTH */
+            case 42: /* ACMD42 SET_CLR_CARD_DETECT */
+                dm5_sdhi_set_resp32(s, ch, 0x00000920U);
+                break;
+            case 41: /* ACMD41 SD_SEND_OP_COND -> Ready + CCS(SDHC) + 3.2-3.4V */
+                s->sdhi[ch].is_hc = true;
+                dm5_sdhi_set_resp32(s, ch, 0xC0FF8000U);
+                break;
+            case 51: /* ACMD51 SEND_SCR (8 bytes) */
+                dm5_sdhi_set_resp32(s, ch, 0x00000920U);
+                s->sdhi[ch].xfer_active = true;
+                s->sdhi[ch].xfer_is_write = false;
+                s->sdhi[ch].xfer_kind = 4;
+                s->sdhi[ch].blk_rem = 1;
+                s->sdhi[ch].blk_size = 8;
+                dm5_sdhi_load_block(s, ch);
+                s->sdhi[ch].info2 |= 0x0100U; /* BRE */
+                break;
+            case 13: /* ACMD13 SD_STATUS (64 bytes) */
+                dm5_sdhi_set_resp32(s, ch, 0x00000920U);
+                s->sdhi[ch].xfer_active = true;
+                s->sdhi[ch].xfer_is_write = false;
+                s->sdhi[ch].xfer_kind = 3;
+                s->sdhi[ch].blk_rem = 1;
+                s->sdhi[ch].buf_pos = 0;
+                s->sdhi[ch].buf_len = 64;
+                memset(s->sdhi[ch].blk_buf, 0, 64);
+                s->sdhi[ch].info2 |= 0x0100U; /* BRE */
+                break;
+            default:
+                dm5_sdhi_set_resp32(s, ch, 0x00000920U);
+                break;
+            }
+            s->sdhi[ch].info1 |= 0x0001U; /* CMD_RSP_END */
+            dm5_sdhi_update_irq(s, ch);
+            return;
+        }
         /* eMMC rejects SD ACMDs (ACMD41 etc.) with timeout so driver falls back to MMC CMD1 */
         s->sdhi[ch].info2 |= 0x0040U;
         dm5_sdhi_update_irq(s, ch);
@@ -1485,26 +1542,49 @@ static void dm5_sdhi_exec_cmd(DM5State *s, int ch, uint16_t cmd_reg)
         s->sdhi[ch].is_hc = true;
         dm5_sdhi_set_resp32(s, ch, 0xC0FF8080U);
         break;
-    case 2: { /* ALL_SEND_CID (MMC) */
-        static const uint8_t cid[16] = {
+    case 2: { /* ALL_SEND_CID */
+        static const uint8_t cid_mmc[16] = {
             0x15, 0x01, 0x00, 'D', 'M', '5', 'M', 'M',
             'C',  0x10, 0x12, 0x34, 0x56, 0x78, 0x91, 0x01
         };
-        dm5_sdhi_set_resp128(s, ch, cid);
+        static const uint8_t cid_sd[16] = {
+            0x03, 'S', 'D', 'D', 'M', '5', 'S', 'D',
+            0x10, 0x12, 0x34, 0x56, 0x78, 0x00, 0xA1, 0x01
+        };
+        dm5_sdhi_set_resp128(s, ch, (ch == 0) ? cid_sd : cid_mmc);
         break;
     }
-    case 3: /* MMC SET_RELATIVE_ADDR */
-        s->sdhi[ch].rca = (uint16_t)(arg >> 16);
-        dm5_sdhi_set_resp32(s, ch, 0x00000500U); /* IDENT -> STBY */
+    case 3: /* MMC SET_RELATIVE_ADDR or SD SEND_RELATIVE_ADDR */
+        if (ch == 0) {
+            s->sdhi[ch].rca = 0x1234U;
+            dm5_sdhi_set_resp32(s, ch, ((uint32_t)s->sdhi[ch].rca << 16) | 0x0500U);
+        } else {
+            s->sdhi[ch].rca = (uint16_t)(arg >> 16);
+            dm5_sdhi_set_resp32(s, ch, 0x00000500U); /* IDENT -> STBY */
+        }
         break;
-    case 6: /* MMC SWITCH */
+    case 6: /* MMC SWITCH or SD SWITCH_FUNC (has_data=1, 64B) */
         dm5_sdhi_set_resp32(s, ch, 0x00000900U); /* TRAN | READY */
+        if (ch == 0 && has_data) {
+            s->sdhi[ch].xfer_active = true;
+            s->sdhi[ch].xfer_is_write = false;
+            s->sdhi[ch].xfer_kind = 5;
+            s->sdhi[ch].blk_rem = 1;
+            s->sdhi[ch].blk_size = 64;
+            dm5_sdhi_load_block(s, ch);
+            s->sdhi[ch].info2 |= 0x0100U; /* BRE */
+        }
         break;
     case 7: /* SELECT_CARD */
         dm5_sdhi_set_resp32(s, ch, 0x00000700U);
         break;
     case 8: /* MMC SEND_EXT_CSD (has_data=1) or SD SEND_IF_COND (has_data=0) */
         if (!has_data) {
+            if (ch == 0) {
+                /* SD v2.0 CMD8 SEND_IF_COND: echo check pattern & VHS */
+                dm5_sdhi_set_resp32(s, ch, arg & 0xFFFU);
+                break;
+            }
             /* SD CMD8 rejected on eMMC -> timeout so driver probes MMC CMD1 */
             s->sdhi[ch].info2 |= 0x0040U;
             dm5_sdhi_update_irq(s, ch);
@@ -1518,12 +1598,26 @@ static void dm5_sdhi_exec_cmd(DM5State *s, int ch, uint16_t cmd_reg)
         dm5_sdhi_load_block(s, ch);
         s->sdhi[ch].info2 |= 0x0100U; /* BRE */
         break;
-    case 9: { /* SEND_CSD (MMC v4.3 HC) */
-        static const uint8_t csd[16] = {
-            0xD0, 0x27, 0x01, 0x32, 0x0F, 0x59, 0x03, 0xFF,
-            0xF6, 0xDB, 0xFF, 0xEF, 0x8E, 0x40, 0x40, 0x01
-        };
-        dm5_sdhi_set_resp128(s, ch, csd);
+    case 9: { /* SEND_CSD */
+        if (ch == 0) {
+            /* SD CSD Version 2.0 (SDHC): capacity = (C_SIZE + 1) * 512 KiB = (C_SIZE + 1) * 1024 sectors */
+            uint32_t nsec = s->sd_total_sectors ? s->sd_total_sectors : (32U * 2048U);
+            uint32_t c_size = (nsec >= 1024U) ? ((nsec / 1024U) - 1U) : 0U;
+            uint8_t csd_sd[16] = {
+                0x40, 0x0E, 0x00, 0x32, 0x5B, 0x59, 0x00,
+                (uint8_t)((c_size >> 16) & 0x3FU),
+                (uint8_t)((c_size >> 8) & 0xFFU),
+                (uint8_t)(c_size & 0xFFU),
+                0x7F, 0x80, 0x0A, 0x40, 0x00, 0x01
+            };
+            dm5_sdhi_set_resp128(s, ch, csd_sd);
+        } else {
+            static const uint8_t csd_mmc[16] = {
+                0xD0, 0x27, 0x01, 0x32, 0x0F, 0x59, 0x03, 0xFF,
+                0xF6, 0xDB, 0xFF, 0xEF, 0x8E, 0x40, 0x40, 0x01
+            };
+            dm5_sdhi_set_resp128(s, ch, csd_mmc);
+        }
         break;
     }
     case 12: /* STOP_TRANSMISSION */
@@ -1574,7 +1668,12 @@ static void dm5_sdhi_exec_cmd(DM5State *s, int ch, uint16_t cmd_reg)
         s->sdhi[ch].buf_len = 512;
         s->sdhi[ch].info2 |= 0x0200U; /* BWE */
         break;
-    case 55: /* APP_CMD -> reject on eMMC with RSP_TO so driver uses MMC path */
+    case 55: /* APP_CMD -> accepted on microSD (ch0), rejected on eMMC (ch1) */
+        if (ch == 0) {
+            s->sdhi[ch].app_cmd = true;
+            dm5_sdhi_set_resp32(s, ch, 0x00000020U);
+            break;
+        }
         s->sdhi[ch].info2 |= 0x0040U;
         dm5_sdhi_update_irq(s, ch);
         return;
@@ -2594,6 +2693,21 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
         } else {
             reply = g_strdup("{\"ok\":false,\"error\":\"invalid key payload\"}");
         }
+    } else if (strstr(line, "\"cmd\":\"sd_eject\"")) {
+        s->sdhi[0].present = false;
+        s->sdhi[0].info1 |= 0x0008U; /* SD_INFO1 CARD_REM */
+        g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER((0U << 8) | 4U), GUINT_TO_POINTER(0x01U));
+        dm5_sdhi_update_irq(s, 0);
+        reply = g_strdup("{\"ok\":true,\"sd_present\":false}");
+    } else if (strstr(line, "\"cmd\":\"sd_insert\"")) {
+        s->sdhi[0].present = (s->sd_blk != NULL);
+        if (s->sdhi[0].present) {
+            s->sdhi[0].info1 |= 0x0010U; /* SD_INFO1 CARD_INS */
+        }
+        g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER((0U << 8) | 4U),
+                            GUINT_TO_POINTER(s->sdhi[0].present ? 0x00U : 0x01U));
+        dm5_sdhi_update_irq(s, 0);
+        reply = g_strdup_printf("{\"ok\":true,\"sd_present\":%s}", s->sdhi[0].present ? "true" : "false");
     } else if (strstr(line, "\"cmd\":\"switch\"")) {
         if (strstr(line, "\"name\":\"hold\"")) {
             s->hold_switch = strstr(line, "\"value\":true") != NULL;
@@ -2911,12 +3025,19 @@ static void olympus_dm5_init(MachineState *machine)
     memory_region_init_io(&s->mmio_usb, NULL, &dm5_usb_ops, s, "em1d.usb", 0x100000);
     memory_region_add_subregion(sysmem, 0xCC000000U, &s->mmio_usb);
 
-    /* Attach optional eMMC block backend (-drive if=none,id=emmc,...) */
+    /* Attach optional microSD (sd) and eMMC (emmc) block backends */
+    s->sd_blk = blk_by_name("sd");
     s->emmc_blk = blk_by_name("emmc");
     memset(s->sdhi, 0, sizeof(s->sdhi));
-    s->sdhi[0].present = false; /* External microSD slot empty by default */
+    s->sdhi[0].present = (s->sd_blk != NULL);
     s->sdhi[0].info1_mask = 0xFFFFU;
     s->sdhi[0].info2_mask = 0xFFFFU;
+    if (s->sd_blk) {
+        blk_set_perm(s->sd_blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                     BLK_PERM_ALL, &error_fatal);
+        int64_t sdlen = blk_getlength(s->sd_blk);
+        s->sd_total_sectors = (sdlen > 0) ? (uint32_t)(sdlen / 512) : (32U * 2048U);
+    }
     s->sdhi[1].present = (s->emmc_blk != NULL);
     s->sdhi[1].info1_mask = 0xFFFFU;
     s->sdhi[1].info2_mask = 0xFFFFU;

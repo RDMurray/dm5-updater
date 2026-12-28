@@ -75,6 +75,7 @@ def _connect(args: argparse.Namespace, eager: bool = False) -> DM5Emulator:
 def cmd_start(args: argparse.Namespace) -> int:
     fw = Path(args.fw)
     emmc = Path(args.emmc) if args.emmc else None
+    sd = Path(args.sd) if args.sd else None
     if not fw.exists():
         raise FileNotFoundError(f"Firmware not found: {fw}")
 
@@ -89,6 +90,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         cmd = DM5Emulator.build_qemu_cmd(
             fw_path=fw,
             emmc_path=emmc,
+            sd_path=sd,
             qmp_port=args.qmp_port,
             uart_port=args.uart_port,
             ctl_port=args.ctl_port,
@@ -130,8 +132,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     status = emu.launch(
         fw_path=fw,
         emmc_path=emmc,
+        sd_path=sd,
         gdb_port=args.gdb_port,
         boot_mode=args.boot_mode,
+        boot_key=args.boot_key,
         trace_stderr=args.trace_stderr,
         start_paused=args.paused,
     )
@@ -236,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start = sub.add_parser("start", help="Launch Olympus DM-5 QEMU emulator")
     p_start.add_argument("--fw", default=str(_default_fw()))
     p_start.add_argument("--emmc", default=str(_default_emmc()))
+    p_start.add_argument("--sd", default=None, help="Optional raw FAT32 microSD image attached to SDHI0 (D:)")
     p_start.add_argument("--gdb-port", type=int, default=None)
     p_start.add_argument("--boot-mode", choices=["sdram", "sram"], default="sdram")
     p_start.add_argument("--boot-key", default=None, help="Key held at reset (e.g. F1 for dual-boot Slot 2)")

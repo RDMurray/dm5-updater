@@ -248,6 +248,7 @@ class DM5Emulator:
     def build_qemu_cmd(
         fw_path: Path,
         emmc_path: Optional[Path] = None,
+        sd_path: Optional[Path] = None,
         qmp_port: int = DEFAULT_QMP_PORT,
         uart_port: int = DEFAULT_UART_PORT,
         ctl_port: int = DEFAULT_CTL_PORT,
@@ -280,6 +281,10 @@ class DM5Emulator:
             qemu_args += [
                 "-drive", f"file={win_to_wsl_path(emmc_path)},if=none,id=emmc,format=raw",
             ]
+        if sd_path is not None and sd_path.exists():
+            qemu_args += [
+                "-drive", f"file={win_to_wsl_path(sd_path)},if=none,id=sd,format=raw",
+            ]
         if append_flags:
             qemu_args += ["-append", " ".join(append_flags)]
         if gdb_port is not None:
@@ -295,6 +300,7 @@ class DM5Emulator:
         self,
         fw_path: Path,
         emmc_path: Optional[Path] = None,
+        sd_path: Optional[Path] = None,
         gdb_port: Optional[int] = None,
         boot_mode: str = "sdram",
         boot_key: Optional[str] = None,
@@ -305,6 +311,7 @@ class DM5Emulator:
         cmd = self.build_qemu_cmd(
             fw_path=fw_path,
             emmc_path=emmc_path,
+            sd_path=sd_path,
             qmp_port=self.qmp_port,
             uart_port=self.uart_port,
             ctl_port=self.ctl_port,
@@ -497,3 +504,9 @@ class DM5Emulator:
 
     def inject_irq(self, num: int, level: int = 1) -> Dict[str, Any]:
         return self.ctl.request({"cmd": "irq", "num": num, "level": level})
+
+    def sd_eject(self) -> Dict[str, Any]:
+        return self.ctl.request({"cmd": "sd_eject"})
+
+    def sd_insert(self) -> Dict[str, Any]:
+        return self.ctl.request({"cmd": "sd_insert"})

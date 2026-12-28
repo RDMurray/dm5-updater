@@ -1,0 +1,229 @@
+#include "folder_mode.h"
+
+/* Verified system controller & codec globals from FUN_3013e000 */
+#define DM5_SYSCNT_FLG_ID_ADDR    ((volatile int *)0x30da8eb8)
+#define DM5_CODEC_SR_CACHE_ADDR   ((volatile uint16_t *)0x30dab772)
+
+/* AudCtrlRenderFile options struct (verified from FUN_3013e000 stack layout uStack_4c..auStack_3a) */
+typedef struct __attribute__((packed)) {
+    uint32_t flags;     /* +0x00: 0x1F */
+    uint32_t reserved;  /* +0x04: 0 */
+    uint16_t opt1;      /* +0x08: fw_play_opt_get1() */
+    uint16_t speed;     /* +0x0A: playback speed (<= 100 here; >100 set via AudCtrlSetSpeed) */
+    uint16_t opt3;      /* +0x0C: fw_play_opt_get2() (2 -> 3) */
+    uint16_t opt4;      /* +0x0E: fw_play_opt_get3() */
+    uint16_t opt5;      /* +0x10: fw_play_opt_get4() */
+    uint16_t eq[7];     /* +0x12..+0x1F: 7-band EQ */
+} AudCtrlOpts;
+
+typedef struct {
+    void    *exinf;
+    uint32_t mbxatr;
+} TkCmbx;
+
+static void    *g_play_handle = NULL;
+static int      g_play_mbx = 0;
+static int      g_play_paused = 0;
+static int      g_syscnt_locked = 0;
+static uint32_t g_elapsed_sec = 0;
+static uint64_t g_cur_pos_ms = 0;
+static uint16_t g_play_path_w[FMODE_MAX_PATH];
+static AudCtrlOpts g_play_opts;
+
+static void ensure_play_mbx(void) {
+    if (g_play_mbx <= 0) {
+        TkCmbx cmbx;
+        cmbx.exinf = NULL;
+        cmbx.mbxatr = 0; /* TA_TFIFO | TA_MFIFO */
+        int id = tk_cre_mbx(&cmbx);
+        if (id > 0) {
+            g_play_mbx = id;
+        }
+    }
+}
+
+static void drain_play_mbx(void) {
+    if (g_play_mbx <= 0) return;
+    void *msg = NULL;
+    while (tk_rcv_mbx(g_play_mbx, &msg, 0) == 0) {
+        /* Drain any stale messages */
+    }
+}
+
+static void populate_play_opts(AudCtrlOpts *o) {
+    dm5_memset(o, 0, sizeof(*o));
+    o->flags = 0x1Fu;
+    o->reserved = 0;
+    o->opt1 = (uint16_t)fw_play_opt_get1();
+    int spd = fw_play_opt_speed();
+    o->speed = (spd > 0 && spd <= 100) ? (uint16_t)spd : 100u;
+    int o3 = fw_play_opt_get2();
+    if (o3 == 2) o3 = 3;
+    o->opt3 = (uint16_t)o3;
+    o->opt4 = (uint16_t)fw_play_opt_get3();
+    o->opt5 = (uint16_t)fw_play_opt_get4();
+}
+
+int fmode_play_start(const uint16_t *utf16_path) {
+    if (!utf16_path || utf16_path[0] == 0) return -1;
+
+    if (g_play_handle != NULL) {
+        fmode_play_stop();
+    }
+
+    /* 1. Silence Voice Guidance before taking DSP/codec ownership */
+    fmode_tts_stop();
+    ensure_play_mbx();
+    drain_play_mbx();
+
+    /* 2. System controller playback lock handshake (mirrors FUN_3013e000) */
+    uint32_t flgptn = 0;
+    fw_syscnt_notify(1, 0x20000u);
+    int flgid = *DM5_SYSCNT_FLG_ID_ADDR;
+    if (flgid > 0) {
+        tk_wai_flg(flgid, 1u, 0x11u, &flgptn, 3000);
+    }
+    g_syscnt_locked = 1;
+
+    /* 3. Ensure 44.1 kHz baseline codec clock */
+    fw_codec_clk_lock(1);
+    if (*DM5_CODEC_SR_CACHE_ADDR != 44100u) {
+        *DM5_CODEC_SR_CACHE_ADDR = 44100u;
+        AudCtrlSetCodecClock(1, 44100u);
+    }
+    fw_codec_clk_lock(0);
+
+    /* 4. Normalize path to backslashes and open via DTBase-free AudCtrlRenderFile */
+    dm5_utf16_copy(g_play_path_w, FMODE_MAX_PATH, utf16_path);
+    dm5_path_slashes_to_backslashes(g_play_path_w);
+    populate_play_opts(&g_play_opts);
+
+    void *handle = NULL;
+    int rc = AudCtrlRenderFile(g_play_path_w, g_play_mbx, &g_play_opts, &handle);
+    if (rc != 0 || handle == NULL) {
+        fmode_play_stop();
+        return -2;
+    }
+
+    g_play_handle = handle;
+    g_play_paused = 0;
+    g_elapsed_sec = 0;
+    g_cur_pos_ms = 0;
+
+    rc = AudCtrlRun(g_play_handle);
+    if (rc != 0) {
+        fmode_play_stop();
+        return -3;
+    }
+
+    /* Apply >100% playback speed if configured */
+    int spd = fw_play_opt_speed();
+    if (spd > 100 && spd <= 200) {
+        AudCtrlSetSpeed(g_play_handle, spd);
+    }
+
+    dm5_set_led(DM5_LED_PLAY_PIN, 1);
+    return 0;
+}
+
+int fmode_play_toggle_pause(void) {
+    if (!g_play_handle) return -1;
+    if (g_play_paused) {
+        fmode_tts_stop();
+        if (AudCtrlRun(g_play_handle) == 0) {
+            g_play_paused = 0;
+            dm5_set_led(DM5_LED_PLAY_PIN, 1);
+        }
+    } else {
+        if (AudCtrlPause(g_play_handle) == 0) {
+            g_play_paused = 1;
+            dm5_set_led(DM5_LED_PLAY_PIN, 0);
+        }
+    }
+    return 0;
+}
+
+int fmode_play_seek_delta_ms(int delta_ms) {
+    if (!g_play_handle) return -1;
+    uint32_t lo = 0, hi = 0;
+    if (AudCtrlGetPosition(g_play_handle, &lo, &hi) == 0) {
+        g_cur_pos_ms = ((uint64_t)hi << 32) | (uint64_t)lo;
+    }
+    int64_t target = (int64_t)g_cur_pos_ms + (int64_t)delta_ms;
+    if (target < 0) target = 0;
+    uint32_t t_lo = (uint32_t)((uint64_t)target & 0xFFFFFFFFu);
+    uint32_t t_hi = (uint32_t)(((uint64_t)target >> 32) & 0xFFFFFFFFu);
+    int rc = AudCtrlSetPosition(g_play_handle, NULL, t_lo, t_hi);
+    if (rc == 0) {
+        g_cur_pos_ms = (uint64_t)target;
+        g_elapsed_sec = (uint32_t)dm5_udiv64(g_cur_pos_ms, 1000u);
+    }
+    return rc;
+}
+
+int fmode_play_stop(void) {
+    if (g_play_handle) {
+        AudCtrlStop(g_play_handle);
+        AudCtrlCloseHandle(g_play_handle);
+        g_play_handle = NULL;
+    }
+    g_play_paused = 0;
+    g_elapsed_sec = 0;
+    g_cur_pos_ms = 0;
+    dm5_set_led(DM5_LED_PLAY_PIN, 0);
+    drain_play_mbx();
+
+    if (g_syscnt_locked) {
+        /* Restore 44.1 kHz clock and release system controller (mirrors FUN_3013e000 teardown) */
+        fw_codec_clk_lock(1);
+        if (*DM5_CODEC_SR_CACHE_ADDR != 44100u) {
+            *DM5_CODEC_SR_CACHE_ADDR = 44100u;
+            AudCtrlSetCodecClock(1, 44100u);
+        }
+        fw_codec_clk_lock(0);
+
+        uint32_t flgptn = 0;
+        fw_syscnt_notify(1, 2u);
+        int flgid = *DM5_SYSCNT_FLG_ID_ADDR;
+        if (flgid > 0) {
+            tk_wai_flg(flgid, 0x10u, 0x11u, &flgptn, 3000);
+        }
+        g_syscnt_locked = 0;
+    }
+    return 0;
+}
+
+int fmode_play_is_active(void) {
+    return g_play_handle != NULL;
+}
+
+int fmode_play_is_paused(void) {
+    return g_play_handle != NULL && g_play_paused;
+}
+
+void fmode_play_poll_tick(void) {
+    if (!g_play_handle) return;
+
+    /* Check async EOF / error notification on mailbox (non-blocking) */
+    if (g_play_mbx > 0) {
+        void *msg = NULL;
+        if (tk_rcv_mbx(g_play_mbx, &msg, 0) == 0 && msg != NULL) {
+            fmode_play_stop();
+            return;
+        }
+    }
+
+    if (!g_play_paused) {
+        uint32_t lo = 0, hi = 0;
+        if (AudCtrlGetPosition(g_play_handle, &lo, &hi) == 0) {
+            g_cur_pos_ms = ((uint64_t)hi << 32) | (uint64_t)lo;
+            g_elapsed_sec = (uint32_t)dm5_udiv64(g_cur_pos_ms, 1000u);
+        } else {
+            g_elapsed_sec++;
+        }
+    }
+}
+
+uint32_t fmode_play_elapsed_sec(void) {
+    return g_elapsed_sec;
+}

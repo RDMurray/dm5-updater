@@ -1,0 +1,102 @@
+#ifndef FOLDER_MODE_H
+#define FOLDER_MODE_H
+
+#include "dm5_sdk.h"
+
+#define FMODE_MAX_ENTRIES   512
+#define FMODE_MAX_NAME      120
+#define FMODE_MAX_PATH      260
+#define FMODE_MAX_DEPTH     16
+
+typedef enum {
+    AUDIO_FMT_NONE = 0,
+    AUDIO_FMT_WAV  = 1,
+    AUDIO_FMT_MP3  = 2,
+    AUDIO_FMT_WMA  = 3,
+} AudioFmt;
+
+typedef enum {
+    FMODE_STATE_BROWSE         = 0,
+    FMODE_STATE_CONTEXT_MENU   = 1,
+    FMODE_STATE_CONFIRM_DELETE = 2,
+    FMODE_STATE_PLAYING        = 3,
+    FMODE_STATE_PLAY_PAUSED    = 4,
+    FMODE_STATE_PLAY_STOPPED   = 5,
+    FMODE_STATE_RECORDING      = 6,
+    FMODE_STATE_REC_PAUSED     = 7,
+} FolderModeState;
+
+typedef struct {
+    uint16_t name_w[FMODE_MAX_NAME];
+    char     short_name[14];
+    uint32_t size;
+    uint8_t  is_dir;
+    uint8_t  is_drive;
+    uint8_t  drive_letter; /* 'C' or 'D' when is_drive */
+    uint8_t  audio_fmt;    /* AudioFmt */
+} FolderEntry;
+
+/* ---- Global state flags shared between home_hook.c and folder_stage.c ---- */
+extern int g_folder_mode_active;
+extern int g_returning_from_folder_mode;
+extern int g_on_home_screen;
+
+/* ---- tts_helper.c ---- */
+void fmode_tts_stop(void);
+void fmode_tts_speak_ascii(const char *text);
+void fmode_tts_speak_utf16(const uint16_t *text_w);
+void fmode_tts_speak_prefix_utf16(const char *prefix_ascii, const uint16_t *name_w);
+
+/* ---- home_hook.c ---- */
+int  home_folder_idx(void);
+void home_launch_folder_mode(void);
+
+/* ---- fs_browser.c ---- */
+int  fs_is_sd_mounted(void);
+int  fs_is_emmc_mounted(void);
+void fs_browser_init(void);
+void fs_browser_save_config(void);
+int  fs_browser_depth(void);
+char fs_browser_drive_letter(void);
+const uint16_t *fs_browser_cur_dir_w(void);
+const char     *fs_browser_cur_dir_83(void);
+int  fs_browser_count(void);
+const FolderEntry *fs_browser_entry(int idx);
+int  fs_browser_refresh(void);
+int  fs_browser_enter_index(int idx);
+int  fs_browser_go_up(int *out_prev_cursor);
+void fs_browser_go_drive_picker(void);
+int  fs_browser_build_entry_path_w(int idx, uint16_t *out_w, size_t max_chars);
+int  fs_browser_create_new_folder(uint16_t *out_name_w, size_t max_chars, int *out_new_idx);
+int  fs_browser_delete_entry(int idx, char *err_msg, size_t err_sz);
+int  fs_browser_find_name(const uint16_t *name_w);
+void fs_browser_format_storage_info(char *out, size_t out_sz);
+
+/* ---- folder_stage.c ---- */
+FolderModeState fmode_get_state(void);
+void fmode_stage_on_enter(void);
+void fmode_stage_on_exit(void);
+void fmode_stage_on_event(int16_t *ev);
+int  fmode_stage_on_stage_msg(int msg, int a1, int a2, int a3);
+void fmode_force_stop_media(void);
+
+/* ---- audio_player.c (Milestone 4) ---- */
+int  fmode_play_start(const uint16_t *utf16_path);
+int  fmode_play_toggle_pause(void);
+int  fmode_play_seek_delta_ms(int delta_ms);
+int  fmode_play_stop(void);
+int  fmode_play_is_active(void);
+int  fmode_play_is_paused(void);
+void fmode_play_poll_tick(void);
+uint32_t fmode_play_elapsed_sec(void);
+
+/* ---- audio_recorder.c (Milestone 5) ---- */
+int  fmode_rec_start(const uint16_t *dir_w, const char *dir_83, char drive_letter, char *err_msg, size_t err_sz);
+int  fmode_rec_toggle_pause(void);
+int  fmode_rec_stop(uint16_t *out_saved_name_w, size_t max_chars);
+int  fmode_rec_is_active(void);
+int  fmode_rec_is_paused(void);
+void fmode_rec_poll_tick(void);
+uint32_t fmode_rec_elapsed_sec(void);
+
+#endif /* FOLDER_MODE_H */

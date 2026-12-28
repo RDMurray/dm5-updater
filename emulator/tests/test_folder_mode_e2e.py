@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""
+Full-system QEMU E2E tests for the Olympus DM-5 Folder Mode C overlay.
+
+Tests in true `boot=sram` dual-boot mode with BOTH virtual eMMC (C:) and virtual microSD (D:):
+  1. Slot-1 safety check: default boot (no F1) runs unmodified stock v1.51 (`110920-01`).
+  2. Slot-2 boot (`bootkey=F1`): boots `110920-FM`, mounts both C: and D: (`vol=0x3`, `sd_det=1`),
+     shows "Folder Mode" on Main Menu with non-silent Nuance TTS Voice Guidance.
+  3. Deep arbitrary-folder browsing on D: (`Notes/Meeting_2026/Subfolder/deep_clip.wav`),
+     parent cursor restore, `F3` Context Menu -> `New Folder` (`NEW_001`), `F2` Erase cancel &
+     confirm, `C:` protected-path guardrails (`System` hidden, `A:`/`B:` never exposed), and
+     native Recorder-mode `F1` return to Main Menu.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "emulator" / "control"))
+sys.path.insert(0, str(REPO_ROOT / "emulator" / "tools"))
+sys.path.insert(0, str(REPO_ROOT / "firmware_mod" / "tools"))
+
+import build_emmc_image as emmc_builder  # noqa: E402
+import build_mod_image as mod_builder  # noqa: E402
+import build_sd_image as sd_builder  # noqa: E402
+from dm5_protocol import DM5Emulator  # noqa: E402
+
+FW_V151 = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+ST2_DIR = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted"
+
+
+def _paced_shell(emu: DM5Emulator, cmd: str, wait_s: float = 1.0) -> str:
+    emu.uart.read_all(clear=True)
+    for ch in cmd:
+        emu.uart.send(ch)
+        time.sleep(0.015)
+    emu.uart.send("\r")
+    deadline = time.monotonic() + wait_s + 2.5
+    out = ""
+    while time.monotonic() < deadline:
+        time.sleep(0.15)
+        out += emu.uart.read_all(clear=True)
+        if "\n> " in out or out.endswith("> "):
+            break
+    return out.strip()
+
+
+class TestFolderModeE2E(unittest.TestCase):
+    qmp_port = 4944
+    uart_port = 4945
+    ctl_port = 4946
+
+    @classmethod
+    def setUpClass(cls):
+        if not FW_V151.exists() or not ST2_DIR.exists():
+            raise unittest.SkipTest("v1.51 firmware or st2 assets not available")
+        cls._tmp = tempfile.TemporaryDirectory()
+        td = Path(cls._tmp.name)
+        cls.mod_fw = td / "t2020_firm_folder_mode.bin"
+        cls.emmc_img = td / "emmc_folder_mode.img"
+        cls.sd_img = td / "sd_test.img"
+
+        mod_builder.build_mod_firmware(
+            stock_fw_path=FW_V151,
+            output_path=cls.mod_fw,
+            build_dir=td / "build",
+            trigger_key="F1",
+        )
+        emmc_builder.build_emmc_image(
+            firmware_path=cls.mod_fw,
+            st2_dir=ST2_DIR,
+            output_path=cls.emmc_img,
+            region="us",
+            model="DM-5",
+        )
+        sd_builder.build_sd_image(cls.sd_img, size_mib=64)
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "_tmp"):
+            cls._tmp.cleanup()
+
+    def test_01_slot1_default_boots_unmodified_stock_v151(self):
+        emu = DM5Emulator(qmp_port=self.qmp_port, uart_port=self.uart_port, ctl_port=self.ctl_port)
+        try:
+            emu.launch(
+                fw_path=self.mod_fw,
+                emmc_path=self.emmc_img,
+                boot_mode="sram",
+                boot_key=None,
+                wait_ready_s=25.0,
+            )
+            deadline = time.monotonic() + 60.0
+            banner = ""
+            while time.monotonic() < deadline:
+                banner = emu.uart.read_all(clear=False)
+                if "110920-01" in banner:
+                    break
+                time.sleep(0.25)
+            self.assertIn("110920-01", banner, "Default Slot-1 boot must remain unmodified stock v1.51")
+            self.assertNotIn("110920-FM", banner)
+        finally:
+            emu.close(terminate=True)
+
+    def test_02_slot2_folder_mode_full_workflow_and_tts(self):
+        emu = DM5Emulator(qmp_port=self.qmp_port + 10, uart_port=self.uart_port + 10, ctl_port=self.ctl_port + 10)
+        try:
+            emu.launch(
+                fw_path=self.mod_fw,
+                emmc_path=self.emmc_img,
+                sd_path=self.sd_img,
+                boot_mode="sram",
+                boot_key="F1",
+                wait_ready_s=25.0,
+            )
+            deadline = time.monotonic() + 65.0
+            banner = ""
+            while time.monotonic() < deadline:
+                banner = emu.uart.read_all(clear=False)
+                st = emu.status()
+                if "110920-FM" in banner and st.get("mmu") and st.get("ticks", 0) > 6500:
+                    break
+                time.sleep(0.3)
+            self.assertIn("110920-FM", banner, "F1 Slot-2 boot must start Folder Mode overlay")
+
+            time.sleep(2.0)
+            # Release F1 boot-trigger key once firmware is booted
+            emu.key_event("F1", False)
+            time.sleep(0.5)
+
+            # Advance first-boot wizards until Main Menu is active
+            deadline = time.monotonic() + 45.0
+            st_txt = ""
+            while time.monotonic() < deadline:
+                st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
+                if "home=1" in st_txt:
+                    break
+                emu.key_tap("OK", hold_ms=250)
+                time.sleep(2.0)
+            self.assertIn("home=1", st_txt)
+            self.assertIn("sd_det=1", st_txt)
+            self.assertIn("vol=0x3", st_txt)
+
+            # Wrap UP to item 7 (Folder Mode) and verify dynamic Nuance TTS speech
+            emu.audio_drain()
+            emu.key_tap("UP", hold_ms=250)
+            wav_path = Path(self._tmp.name) / "tts_folder_mode.wav"
+            aud = emu.record_audio_wav(wav_path, seconds=2.0)
+            self.assertGreater(aud["peak"], 1000, "Nuance TTS should speak 'Folder Mode'")
+            self.assertGreater(aud["rms"], 50.0)
+
+            st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
+            self.assertIn("hcur=7", st_txt)
+
+            # Enter Folder Mode -> verify drive picker shows ONLY C: and D: (never A:/B:)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.2)
+            ui_root = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("Internal (C:)", ui_root)
+            self.assertIn("SD Card (D:)", ui_root)
+            self.assertNotIn("(A:)", ui_root)
+            self.assertNotIn("(B:)", ui_root)
+
+            # Enter C: -> verify System is hidden
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            ui_c = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("RECORDER", ui_c)
+            self.assertNotIn("System", ui_c)
+
+            # Back up to drive picker (LEFT), then enter SD Card (D:)
+            emu.key_tap("LEFT", hold_ms=250)
+            time.sleep(0.8)
+            emu.key_tap("DOWN", hold_ms=250)
+            time.sleep(0.6)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            ui_d = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("Notes", ui_d)
+            self.assertIn("root_memo.wav", ui_d)
+            self.assertNotIn("SYSTEM", ui_d)
+
+            # Navigate 3 levels deep into D:/Notes/Meeting_2026/Subfolder
+            # Notes is at index 4 (AUDIOBOOK=0, DAISY=1, IMAGE=2, Music=3, Notes=4)
+            for _ in range(4):
+                emu.key_tap("DOWN", hold_ms=200)
+                time.sleep(0.35)
+            emu.key_tap("OK", hold_ms=250)  # -> D:/Notes
+            time.sleep(0.9)
+            ui_notes = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("Meeting_2026", ui_notes)
+
+            emu.key_tap("OK", hold_ms=250)  # -> D:/Notes/Meeting_2026
+            time.sleep(0.9)
+            ui_mtg = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("Subfolder", ui_mtg)
+            self.assertIn("intro.wav", ui_mtg)
+
+            emu.key_tap("OK", hold_ms=250)  # -> D:/Notes/Meeting_2026/Subfolder
+            time.sleep(0.9)
+            ui_sub = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("deep_clip.wav (AUDIO)", ui_sub)
+            st_sub = _paced_shell(emu, "fmode status", wait_s=0.6)
+            self.assertIn("depth=4", st_sub)
+
+            # F3 Context Menu -> OK (New Folder -> NEW_001) inside deep nested SD folder!
+            emu.key_tap("F3", hold_ms=250)
+            time.sleep(0.7)
+            self.assertIn("state=1", _paced_shell(emu, "fmode status", wait_s=0.6))
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            ui_after_mk = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("NEW_001 (DIR)", ui_after_mk)
+
+            # F2 Erase -> STOP (Cancel) -> NEW_001 preserved
+            emu.key_tap("F2", hold_ms=250)
+            time.sleep(0.7)
+            self.assertIn("state=2", _paced_shell(emu, "fmode status", wait_s=0.6))
+            emu.key_tap("STOP", hold_ms=250)
+            time.sleep(0.7)
+            self.assertIn("NEW_001 (DIR)", _paced_shell(emu, "fmode ui", wait_s=0.8))
+
+            # F2 Erase -> OK (Confirm) -> NEW_001 removed
+            emu.key_tap("F2", hold_ms=250)
+            time.sleep(0.7)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            self.assertNotIn("NEW_001", _paced_shell(emu, "fmode ui", wait_s=0.8))
+
+            # F1 returns directly to Main Menu with Folder Mode focused (native Recorder parity)
+            emu.key_tap("F1", hold_ms=250)
+            time.sleep(1.2)
+            st_home = _paced_shell(emu, "fmode status", wait_s=0.6)
+            self.assertIn("home=1", st_home)
+            self.assertIn("hcur=7", st_home)
+            self.assertIn("active=0", st_home)
+        finally:
+            emu.close(terminate=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

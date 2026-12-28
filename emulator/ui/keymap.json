@@ -1,0 +1,36 @@
+{
+  "description": "Default PC keyboard bindings to Olympus DM-5 hardware buttons and switches.",
+  "keys": {
+    "Up": "UP",
+    "Down": "DOWN",
+    "Left": "LEFT",
+    "Right": "RIGHT",
+    "Return": "OK",
+    "space": "OK",
+    "Escape": "STOP",
+    "BackSpace": "STOP",
+    "r": "REC",
+    "R": "REC",
+    "m": "MENU",
+    "M": "MENU",
+    "l": "LIST",
+    "L": "LIST",
+    "e": "ERASE",
+    "E": "ERASE",
+    "Delete": "ERASE",
+    "v": "VOICE",
+    "V": "VOICE",
+    "F1": "F1",
+    "F2": "F2",
+    "F3": "F3",
+    "plus": "VOL_UP",
+    "equal": "VOL_UP",
+    "minus": "VOL_DOWN"
+  },
+  "switches": {
+    "h": "hold",
+    "H": "hold",
+    "p": "power",
+    "P": "power"
+  }
+}

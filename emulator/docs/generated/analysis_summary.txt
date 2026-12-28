@@ -1,0 +1,3 @@
+Total MMIO pages referenced by code: 22
+Total exact MMIO addresses referenced by code: 75
+Total functions referencing MMIO: 89

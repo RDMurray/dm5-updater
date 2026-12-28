@@ -1,0 +1,92 @@
+# Olympus DM-5 Full-System Emulator
+
+Full-system emulator running the **100% unmodified Olympus DM-5 firmware** (`t2020_firm.bin`, v1.51 primary / v1.30 optional) on a custom **`olympus-dm5`** machine in upstream **QEMU 9.2.0** (`qemu-system-arm`, `-cpu arm1176`), controlled from native Windows Python via an agent-friendly CLI (`dm5ctl`) and a desktop UI (`dm5-ui`) with live 240×320 color LCD, keyboard-mapped buttons, and real-time 44.1 kHz stereo audio (including English Voice Guidance TTS).
+
+See [`docs/dm5-hardware-spec.md`](docs/dm5-hardware-spec.md) for the full Ghidra-verified hardware, RTOS, boot chain, storage layout, audio/DSP, and keypad specification.
+
+## Architecture
+
+- **CPU / SoC:** NEC / Renesas **EMMA Mobile 1-D512** (`ARM1176JZF-S`, ARMv6KZ, VFPv2, full CP15 MMU) running eSOL **eT-Kernel** (T-Kernel 2.0 / μITRON).
+- **QEMU Machine ([`qemu/hw/arm/olympus_dm5.c`](qemu/hw/arm/olympus_dm5.c)):**
+  - Models AINT (`0xC0020000`), phase-locked 1 ms TI0 OS tick (`0xC0000000`), SMU clocks/PLLs/DSP power domain (`0xC0110000`), MEMC self-refresh (`0x80010730`), `8250_em` UART0–2 (`0x50000000`), I2C0–1 (`0x50030000`/`0x50040000`), SPI0 `sbprc` with card-detect & SPI1–2 (`0xC0120000`/`0xC0130000`/`0x40130000`), SDHI0/1 eMMC (`0x50050000`/`0x50090000`), 30-channel DMAC with 2-deep PCM queues (`0x40090000`), LCDC + IMC 240×320 RGB565 display with 64-bit dirty-frame hashing (`0x40260000`/`0x40270000`), GIO 4×3 keypad matrix with 115 ms minimum tap latch (`0xC0050000`), real-time 44.1 kHz stereo PCM0 audio DMA (`0x400D0000`), and SPXK701 DSP OMF HLE (`OMX.NEC.EL.SRC` resampler + `OMX.NEC.EL.DVM`).
+- **Virtual eMMC Image ([`tools/build_emmc_image.py`](tools/build_emmc_image.py)):**
+  - Builds a deterministic 288 MiB raw eMMC image (`build/emmc_v151.img`) with raw firmware at LBA 1 and **three MBR FAT32 partitions** matching real DM-5 storage:
+    - **Partition 1 (`A:`):** 32 MiB hidden boot/factory partition (`DM5_BOOT`)
+    - **Partition 2 (`B:`):** 96 MiB hidden system partition (`DM5_SYS`) with all 284 `st2` assets (`B:/system/omf/`, `alarm/`, `nuance/` TTS & ASR voices, `OL_GUIDE/*/guide.xml`) and factory `B:/system/T2020_def_prm.dat` (defaults to `--model DM-5 --region us` English)
+    - **Partition 3 (`C:`):** 128 MiB internal user storage (`OLYMPUS_DM5`) with `RECORDER/FOLDER_A`..`FOLDER_E`, `MUSIC`, `PODCAST`, `AUDIBLE`, `DAISY`, `PICTURE`, `TEXT`, `SCHEDULE`, and `System/Update`
+- **Control & Agent CLI ([`control/dm5ctl.py`](control/dm5ctl.py), [`control/dm5_protocol.py`](control/dm5_protocol.py)):**
+  - Buffered TCP (`TCP_NODELAY`) bridge to QMP (`:4444`), UART0 debug shell (`:4445`), and the `dm5-ctl` JSON-lines channel (`:4446`), launching QEMU with `-accel tcg,tb-size=256`.
+- **Desktop UI & Audio ([`ui/dm5_ui.py`](ui/dm5_ui.py), [`ui/win_audio.py`](ui/win_audio.py), [`ui/keymap.json`](ui/keymap.json)):**
+  - Scaled 240×320 dirty-checked LCD viewport, live emulation speed indicator, clickable front-panel buttons + FIFO-queued keyboard input, REC/PLAY LEDs, HOLD/POWER switches, collapsible UART0 debug shell drawer, and zero-dependency real-time Windows `winmm.dll` audio with a 3-chunk (~140 ms) jitter buffer and automatic tail flushing.
+
+## Quick Start
+
+### 1. Build the Virtual eMMC Disk Image
+```powershell
+python emulator/tools/build_emmc_image.py `
+  --fw agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin `
+  --st2-dir agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted `
+  --region us --model DM-5 `
+  -o build/emmc_v151.img
+```
+Region options: `us` (US English *Jill*, default), `eu` (UK English *Serena* + 11 European languages), `jp` (Japanese *Kyoko*). Pass `--user-dir <dir>` to pre-populate files onto `C:/`.
+
+### 2. Launch the Desktop UI (`dm5-ui`)
+```powershell
+python emulator/ui/dm5_ui.py
+```
+On the very first boot of a newly built `emmc_v151.img`, allow ~10 seconds for the firmware to initialize its `DTBase` folder database on `C:/` (subsequent boots reuse the persisted image and start faster).
+
+To attach to an already-running background emulator instead of auto-launching QEMU:
+```powershell
+python emulator/ui/dm5_ui.py --connect
+```
+
+Default keyboard mappings (customizable in [`ui/keymap.json`](ui/keymap.json)):
+- **Arrow keys:** D-pad `UP` / `DOWN` / `LEFT` / `RIGHT`
+- **Enter / Space:** `OK` (Play / Confirm)
+- **Esc / Backspace:** `STOP`
+- **R / M / L / E / V:** `REC` / `MENU` / `LIST` / `ERASE` / `VOICE`
+- **F1 / F2 / F3:** Function keys
+- **+ / -:** Volume Up / Down
+- **H / P:** Toggle `HOLD` / `POWER` switches
+
+### 3. Agent / CLI Control (`dm5ctl`)
+```powershell
+# Launch detached background emulator
+python emulator/control/dm5ctl.py start --detach --json
+
+# Query CPU/MMU/LCD/DSP/audio status
+python emulator/control/dm5ctl.py status --json
+
+# Send button inputs (e.g. step past Clock Setup -> Voice Guidance -> Main Menu)
+python emulator/control/dm5ctl.py key seq "OK,OK" --ms 250 --gap-ms 2000 --json
+
+# Capture live LCD screenshot and 44.1 kHz stereo PCM audio WAV
+python emulator/control/dm5ctl.py screen save build/screen.png --json
+python emulator/control/dm5ctl.py audio record build/audio.wav --seconds 2 --json
+
+# Run commands on the DM-5 built-in eT-Kernel UART0 debug shell
+python emulator/control/dm5ctl.py shell "tsk"
+
+# Open interactive agent/developer console REPL
+python emulator/control/dm5ctl.py console
+
+# Shut down the emulator cleanly
+python emulator/control/dm5ctl.py stop
+```
+
+### 4. Rebuilding QEMU Machine or Re-running Ghidra Analysis
+```powershell
+# Incremental release (-O3) QEMU rebuild in WSL2 (~20s)
+wsl -d Ubuntu -- bash -lc 'sed "s/\x0d$//" /mnt/c/Users/robbie/src/dm5-project/emulator/qemu/sync_and_build.sh | bash'
+
+# Headless Ghidra 12.2 peripheral analysis (operates on build/ghidra_work copy)
+powershell -ExecutionPolicy Bypass -File emulator/ghidra/run_analysis.ps1
+```
+
+### 5. Running the Automated Test Suite
+```powershell
+python -m unittest discover -s emulator/tests -v
+```
+Verifies eMMC 3-partition layout & `DM-5` factory parameters, full-system boot with ARMv6 MMU, UART0 debug shell tasks (`USRAPP`/`KEYCNT`/`TTSCNT`), LCD rendering & keypad navigation, and synthesized Nuance TTS speech audio quality via SPXK701 `OMX.NEC.EL.SRC`.

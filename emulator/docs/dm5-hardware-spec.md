@@ -45,7 +45,7 @@ The unmodified firmware binary (`t2020_firm.bin` / `res251.bin`, `14,619,660` by
 1. **SRAM Boot Stub (`0xA0000000`, optional `boot=sram` mode):**
    - `boot_init_clock_pll` (`0xA00001E4`): configures SMU PLLs (`0xC0110080..0x98`), polling `(SMU+0x80 & 0xF00) == (mode << 8)` and `(SMU+0x98 & 0xF) == 0`.
    - `boot_configure_bus_controller` (`0xA00005F0`): configures CHG (`0xC0140200..0x38C`).
-   - `boot_init_storage_controller` (`0xA0000AD4`): initializes `0xC00A2020` (bit 1 ready) and `0xC00A1010` (`0x300` ready).
+   - `boot_init_storage_controller` (`0xA0000AD4`): initializes `0xC00A2020` (bit 1 ready) and polls `0xC00A2010` / `0xC00A1010` (`0x300` ready).
    - `boot_configure_address_windows` (`0xA00008FC`): sets AB0 bus windows (`0x2FFF0000`).
    - `boot_reset_cp15` (`0xA0000078`): invalidates cache/TLB, sets `DACR = 5`, `SCTLR = 0x1000`.
    - `boot_load_sdram_image` (`0xA0000D08`): reads `0xDF040C` bytes from eMMC (`SDHI1` at `0x50090000`, LBA 1) into SDRAM `0x30000000` and jumps to `0x30000000`.
@@ -56,6 +56,20 @@ The unmodified firmware binary (`t2020_firm.bin` / `res251.bin`, `14,619,660` by
 3. **Filesystem, DSP & UI Bring-up:**
    - Mounts internal eMMC (`SDHI1`, `disk_mount` → `FUN_30027fbc` → `FUN_301f93a2`) as `A:`, `B:`, `C:`.
    - Loads `B:/system/T2020_def_prm.dat` (`FUN_301593c4`), boots the SPXK701 DSP via `SMU+0x0000 = 0` + 3-phase IPC handshake (`0x00FF4000`), initializes `DTBase` on `C:`, plays `B:/system/alarm/AlarmOpening.wav`, starts GEAL UI, and speaks the initial Clock Setup / Voice Guidance prompts via Nuance TTS.
+
+### Dual-Boot Stage-1 Architecture (Hardware Verified)
+
+Built by [`emulator/tools/build_dualboot_image.py`](../tools/build_dualboot_image.py) and **verified on physical DM-5 hardware** (flashed via `DM5Updater.exe`) as well as QEMU `boot=sram`:
+
+- **Hook & code placement:** Replaces the single instruction at `0xA0000D64` (`cmp r12, #0` in `boot_load_sdram_image`, immediately after eMMC High-Speed `CMD6` switch) with `b 0xA0000DAC`. The 456-byte ARMv6 stub occupies `0xA0000DAC–0xA0000F73` inside the 596-byte zero tail (`0x0DAC–0x0FFF`, leaving 140 bytes spare).
+- **Stage-1 pin muxing requirement:** `boot_configure_bus_controller` leaves keypad pins muxed to alternate functions with pull-ups disabled (`CHG_PINSEL_G000=0x55408014`, `CHG_PINSEL_G080=0x5555557F`, `CHG_PULL0=0x11051155`); the OS normally configures GPIO + pull-ups later (`FUN_3012e81a`/`FUN_3012e8a8`). The Stage-1 stub explicitly saves `CHG_PINSEL` and `CHG_PULL` for the trigger row/col pins, temporarily switches them to GPIO with input pull-up on the column pin, runs a 2-phase active-low verification (drive row HIGH → confirm column reads HIGH; drive row LOW → confirm column reads LOW) to reject floating lines, and restores `CHG_PINSEL`/`CHG_PULL` before returning.
+- **Trigger key:** Default `F1` (left soft key, `GIO 85` row / `GIO 7` col, matrix bit 9). Note that `POWER`/`HOLD` is a single 3-position slider on the DM-5, so `HOLD` cannot be used as a power-on trigger.
+- **Partition 1 slot layout (max `137,086` sectors / `70,188,032` bytes before `B:` at `LBA 137,088`):**
+  - `0x00000000–0x00000FFF` (`LBA 1..8`): Patched 4 KiB Stage-1 SRAM stub.
+  - `0x00001000–0x00DF140B` (`LBA 9..28,554`): Slot 1 — unmodified stock DM-5 v1.51 SDRAM image.
+  - `0x01000000–0x010001FF` (`LBA 32,769` / `0x8001`): Slot 2 512-byte `DM5B` header (`magic = 0x42354D44`, `flags`, `payload_size`, `load_addr`, `entry_addr`, `checksum32` = sum of little-endian 32-bit words).
+  - `0x01000200+` (`LBA 32,770+`): Slot 2 raw SDRAM payload (up to 48 MiB).
+- **Fail-safe fallback:** If `F1` is not held, or if the `DM5B` magic, alignment/bounds (`payload_size` 4-byte aligned, `<= 48 MiB`, `load_addr`/`entry_addr` in `0x30000000..0x33FFFFFF`), or 32-bit word checksum fails, the stub restores `r3`, `r12`, `CHG`, and `GIO` registers and branches to `0xA0000D68` to execute the unmodified stock Slot-1 load path.
 
 ---
 

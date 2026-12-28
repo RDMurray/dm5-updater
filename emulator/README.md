@@ -10,7 +10,7 @@ See [`docs/dm5-hardware-spec.md`](docs/dm5-hardware-spec.md) for the full Ghidra
 - **QEMU Machine ([`qemu/hw/arm/olympus_dm5.c`](qemu/hw/arm/olympus_dm5.c)):**
   - Models AINT (`0xC0020000`), phase-locked 1 ms TI0 OS tick (`0xC0000000`), SMU clocks/PLLs/DSP power domain (`0xC0110000`), MEMC self-refresh (`0x80010730`), `8250_em` UART0–2 (`0x50000000`), I2C0–1 (`0x50030000`/`0x50040000`), SPI0 `sbprc` with card-detect & SPI1–2 (`0xC0120000`/`0xC0130000`/`0x40130000`), SDHI0/1 eMMC (`0x50050000`/`0x50090000`), 30-channel DMAC with 2-deep PCM queues (`0x40090000`), LCDC + IMC 240×320 RGB565 display with 64-bit dirty-frame hashing (`0x40260000`/`0x40270000`), GIO 4×3 keypad matrix with 115 ms minimum tap latch (`0xC0050000`), real-time 44.1 kHz stereo PCM0 audio DMA (`0x400D0000`), and SPXK701 DSP OMF HLE (`OMX.NEC.EL.SRC` resampler + `OMX.NEC.EL.DVM`).
 - **Virtual eMMC Image ([`tools/build_emmc_image.py`](tools/build_emmc_image.py)):**
-  - Builds a deterministic 288 MiB raw eMMC image (`build/emmc_v151.img`) with raw firmware at LBA 1 and **three MBR FAT32 partitions** matching real DM-5 storage:
+  - Builds a deterministic 288 MiB raw eMMC image (`build/emmc_v151.img`, auto-expanding for larger dual-boot firmware images up to Partition 1's 137,086-sector limit) with raw firmware at LBA 1 and **three MBR FAT32 partitions** matching real DM-5 storage:
     - **Partition 1 (`A:`):** 32 MiB hidden boot/factory partition (`DM5_BOOT`)
     - **Partition 2 (`B:`):** 96 MiB hidden system partition (`DM5_SYS`) with all 284 `st2` assets (`B:/system/omf/`, `alarm/`, `nuance/` TTS & ASR voices, `OL_GUIDE/*/guide.xml`) and factory `B:/system/T2020_def_prm.dat` (defaults to `--model DM-5 --region us` English)
     - **Partition 3 (`C:`):** 128 MiB internal user storage (`OLYMPUS_DM5`) with `RECORDER/FOLDER_A`..`FOLDER_E`, `MUSIC`, `PODCAST`, `AUDIBLE`, `DAISY`, `PICTURE`, `TEXT`, `SCHEDULE`, and `System/Update`
@@ -85,8 +85,24 @@ wsl -d Ubuntu -- bash -lc 'sed "s/\x0d$//" /mnt/c/Users/robbie/src/dm5-project/e
 powershell -ExecutionPolicy Bypass -File emulator/ghidra/run_analysis.ps1
 ```
 
-### 5. Running the Automated Test Suite
+### 5. Building & Testing Dual-Boot Firmware Images
+
+The Stage-1 dual-boot builder ([`tools/build_dualboot_image.py`](tools/build_dualboot_image.py)) patches the stock 4 KiB SRAM stub to boot unmodified stock v1.51 from Slot 1 by default or a verified Slot-2 payload (at the 16 MiB offset / `LBA 32,769`) when **`F1`** is held at power-on, with automatic fallback to Slot 1 on any error. **Verified working on a physical Olympus DM-5 flashed via `DM5Updater.exe`.**
+
+```powershell
+# Build dual-boot image (Slot 1 = stock v1.51, Slot 2 = cloned v1.51 patched to Ver 1.520)
+python emulator/tools/build_dualboot_image.py -o build/t2020_firm_dualboot.bin
+
+# Or package a custom Slot-2 raw SDRAM payload
+python emulator/tools/build_dualboot_image.py --slot2-bin path/to/os2.bin -o build/t2020_firm_dualboot.bin
+
+# Build a virtual eMMC image containing the dual-boot firmware and test with boot=sram + F1 held
+python emulator/tools/build_emmc_image.py --fw build/t2020_firm_dualboot.bin -o build/emmc_dualboot.img
+python emulator/control/dm5ctl.py start --boot sram --emmc build/emmc_dualboot.img --boot-key F1 --detach --json
+```
+
+### 6. Running the Automated Test Suite
 ```powershell
 python -m unittest discover -s emulator/tests -v
 ```
-Verifies eMMC 3-partition layout & `DM-5` factory parameters, full-system boot with ARMv6 MMU, UART0 debug shell tasks (`USRAPP`/`KEYCNT`/`TTSCNT`), LCD rendering & keypad navigation, and synthesized Nuance TTS speech audio quality via SPXK701 `OMX.NEC.EL.SRC`.
+Verifies eMMC 3-partition layout & `DM-5` factory parameters, Stage-1 dual-boot builder & `DM5B` checksums (`test_dualboot.py`), `boot=sram` dual-boot E2E (default Slot 1, `F1`-held Slot 2 `Ver 1.520`, and corrupted Slot-2 fallback in `test_dualboot_e2e.py`), full-system boot with ARMv6 MMU, UART0 debug shell tasks (`USRAPP`/`KEYCNT`/`TTSCNT`), LCD rendering & keypad navigation, and synthesized Nuance TTS speech audio quality via SPXK701 `OMX.NEC.EL.SRC`.

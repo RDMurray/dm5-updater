@@ -33,8 +33,18 @@ verified independently in the LS-100 binary.
   Factory layout: p0 raw firmware LBA 1, 130,945 sectors; B: system
   LBA 131,295, 1,048,353 sectors (FAT16 on hardware); user LBA
   1,187,840 resized to disk. Stock image ends LBA 32,107.
-- LCD: colour TFT, RGB666 layers, PWM backlight via SBPRC; published
-  2.0" 42×34.5 mm; resolution/panel part unpinned.
+- LCD: colour TFT **176×220** (pinned LS100-UI 2026-12-29: LCDC timing
+  struct built at firmware 0x30099a7a — H total/active 194/176,
+  V total/active 238/220, sync 6, porch 12; written to LCDC
+  0x40270030..0x4c by FUN_3009986c; IMC UI layer at 0x40260300:
+  stride 0x160=352 B = 176 RGB565 px, size reg +0x54 = 0x00dc00b0,
+  double-buffered bases 0x33944000/0x3396f000). Panel interface
+  RGB666, UI layer format RGB565; PWM backlight via SBPRC; published
+  2.0" 42×34.5 mm (portrait 176×220 at ~0.19 mm pitch); panel part
+  unpinned. Checker layer-test assets (240×320 YUV420, 80×48 RGB666,
+  112×84) are generic GEAL test images, not panel size. Boot reaches
+  the Time & Date setup screen (first-boot RTC wizard) and waits for
+  keys; menus render.
 - USB: MSC + audio class + HID, host mode, charging 400/700 mA.
   VID 0x07b4; **PID unknown** (needs `lsusb` on hardware).
 - RTC: Ricoh R2023 (high confidence). Battery LI-50B (published).
@@ -62,6 +72,6 @@ stock. Builder: `emulator/tools/build_dualboot_image.py --device ls100`.
 ## Open items
 
 USB PID/LUNs (`lsusb`), trigger-button press test, flag 0x8051,
-LCD resolution/controller, SBPRC part/protocol/watchdog, ADAU1761
+LCD controller part, SBPRC part/protocol/watchdog, ADAU1761
 I2C strap, BOOT_SEL/SD-boot strapping, C:/D: mapping, version-string
 offsets for clone tagging. Board photos would settle several.

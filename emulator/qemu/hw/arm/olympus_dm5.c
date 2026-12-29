@@ -87,8 +87,11 @@ typedef struct DM5MmioEvent {
 
 /* Board config: EMMA Mobile-1 D512 SoC is shared; these are the
  * board-level deltas. LS-100: entry +0xCC, 5x4 key matrix (rows
- * 86,108,109,85,111 x cols 7,3,2,8; REPORT-LS100-B), LCD resolution
- * unknown (240x320 placeholder, RGB666 on hardware). */
+ * 86,108,109,85,111 x cols 7,3,2,8; REPORT-LS100-B), LCD 176x220
+ * (pinned LS100-UI: LCDC timing struct at firmware 0x30099a7a has
+ * H total/active 194/176, V total/active 238/220; IMC layer stride
+ * 352 B = 176 RGB565 px, size reg 0x00dc00b0; panel interface
+ * RGB666, UI layer RGB565). DM-5 stays 240x320. */
 typedef struct OlympusBoard {
     const char *name;
     uint32_t entry_offset;
@@ -103,7 +106,7 @@ static const OlympusBoard olympus_dm5_board = {
     { 86, 108, 109, 85, 0 }, 4, { 7, 3, 2, 0 }, 3,
 };
 static const OlympusBoard olympus_ls100_board = {
-    "olympus-ls100", 0xCC, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
+    "olympus-ls100", 0xCC, 176, 220,
     { 86, 108, 109, 85, 111 }, 5, { 7, 3, 2, 8 }, 4,
 };
 
@@ -179,7 +182,7 @@ typedef struct DM5State {
     uint32_t led_state;      /* bit0=REC, bit1=PLAY, bit2=BACKLIGHT */
     uint32_t backlight_pwm;
 
-    /* LCDC / Framebuffer (240x320) */
+    /* LCDC / Framebuffer (board geometry: DM-5 240x320, LS-100 176x220) */
     uint32_t lcd_fb_addr;
     uint32_t lcd_width;
     uint32_t lcd_height;

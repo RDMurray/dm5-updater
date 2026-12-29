@@ -1,0 +1,9 @@
+address	file_offset	mode	name	evidence
+a0000c18	000c18	A	emmc_read	LS100-B: CMD18 read fn (lba,dst,size-1), ctrl 0x50090000
+a0000d04	000d04	A	boot_load_sdram_image	LS100-A/B: loader, main LBA9 to 0x30000000, entry 0x300000cc
+3004e3b0	04f3b0	T	key_matrix_scan	LS100-B: 5x4 scan, table 0x301b4f94
+3006dddc	06eddc	T	update_program_step2	LS100-B: 1MiB chunks raw write LBA1
+3006ea38	06fa38	T	update_full	LS100-B: divide/mkfs/program/resources
+300a417c	0a517c	T	usb_msc_lba_translate	LS100-B: p2 presented as whole disk
+300aad14	0abd14	T	divide_mkfs	LS100-B: MBR/BPB/FAT writes only
+301240b4	1250b4	T	usb_update_trigger	LS100-B: flag 0x8051 divide vs program-only

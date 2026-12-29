@@ -2883,12 +2883,38 @@ static void dm5_ctl_send(DM5State *s, const char *json_line)
 static int dm5_key_name_to_bit(DM5State *s, const char *name)
 {
     if (s->board == &olympus_ls100_board) {
-        /* LS-100 button names not in firmware; F1 = inferred row85/col7
-         * (bit 12), BIT0..BIT19 raw matrix positions. */
-        if (g_ascii_strcasecmp(name, "F1") == 0) return 12;
-        if (g_ascii_strncasecmp(name, "BIT", 3) == 0) {
+        /* LS-100 5x4 matrix, bit = row*4+col, rows 86,108,109,85,111 x
+         * cols 7,3,2,8 (table 0x301b4f94, scan FUN_3004e3b0, dispatch
+         * FUN_30090baa). Verified in emulation via checker `key state`
+         * (all 20 bits scan active-low; bits 17-19 have no event code).
+         * Event codes: UP2 DOWN3 LEFT4 RIGHT5 OK6 at the same GIO pairs
+         * and with the same codes as DM-5; REC code 0x0b likewise.
+         * Remaining names are INFERRED from the guidance key-name order
+         * (UP DOWN LEFT RIGHT OK F1 F2 F3 REC PLAY STOP ERASE HOME LIST
+         * MENU S_UP S_DOWN) against dispatch codes 7,8,9,0x0d..0x14;
+         * physical naming still needs Robbie's hardware press test.
+         * "F1" is kept at bit 12 (row85/col7) because that is the
+         * dual-boot stub trigger position (bootkey=F1); the event-code
+         * evidence instead puts a candidate F1 (code 7) at bit 9, named
+         * FN1 here, and MENU (code 0x11) at bit 12. Do not rename the
+         * trigger until the hardware press test settles it. */
+        static const struct { const char *name; int bit; } ls100_map[] = {
+            { "F3", 0 }, { "S_UP", 1 }, { "VOL_UP", 1 },
+            { "F2", 2 }, { "ERASE", 3 },
+            { "UP", 4 }, { "DOWN", 5 }, { "RIGHT", 6 }, { "HOME", 7 },
+            { "LEFT", 8 }, { "FN1", 9 }, { "OK", 10 }, { "PLAY", 15 },
+            { "STOP", 11 }, { "MENU", 12 }, { "F1", 12 },
+            { "LIST", 13 }, { "REC", 14 },
+            { "S_DOWN", 16 }, { "VOL_DOWN", 16 },
+        };
+        if (g_ascii_strncasecmp(name, "BIT", 3) == 0 && name[3] >= '0' && name[3] <= '9') {
             int b = atoi(name + 3);
             return (b >= 0 && b < 20) ? b : -1;
+        }
+        for (int i = 0; i < (int)ARRAY_SIZE(ls100_map); i++) {
+            if (g_ascii_strcasecmp(name, ls100_map[i].name) == 0) {
+                return ls100_map[i].bit;
+            }
         }
         return -1;
     }

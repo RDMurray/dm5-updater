@@ -13,3 +13,9 @@ a0000d04	000d04	A	boot_load_sdram_image	LS100-A/B: loader, main LBA9 to 0x300000
 300998c4	09a8c4	T	lcdc_init_regs	LS100-UI: LCDC +0x04=0x180, +0x1c=0x3f3f3f
 30099a7a	09aa7a	T	lcd_dev_create	LS100-UI: timing H 194/176/6/12 V 238/220/6/12 => panel 176x220
 300bbf6c	0bcf6c	T	checker_scr2_layer_test	LS100-UI: scr2 layer test, 240x320/80x48/112x84 test assets not panel size
+30090baa	091baa	T	key_dispatch	LS100-INPUT: matrix bit->event code (UP2 DOWN3 LEFT4 RIGHT5 OK6 REC0x0b; codes 7,8,9,0x0d-0x14 inferred names)
+300cdc8c	0cec8c	T	param_get_s16	LS100-INPUT: lookup param id, return (short)entry[0x36] or -1
+300cdc5a	0cec5a	T	param_set_s16	LS100-INPUT: set param id value
+3013113c	13213c	T	priv_firm_up_select_enter	LS100-INPUT: PrivFirmUpSelect.c entry (table 0x30f1514c); sets param 0x8051=0
+3006dd9a	06ed9a	T	update_send_msg8_divide	LS100-INPUT: mailbox msg 8 = full divide update
+3006ddac	06edac	T	update_send_msg16_program	LS100-INPUT: mailbox msg 16 = program-only update

@@ -36,6 +36,15 @@ VALID_KEYS = [
     "VOL_UP", "VOL_DOWN",
 ]
 
+# LS-100 names accepted by the olympus-ls100 machine (see olympus_dm5.c
+# for evidence/inference status; BIT0..BIT19 are raw 5x4 matrix bits).
+LS100_VALID_KEYS = [
+    "F1", "FN1", "F2", "F3",
+    "UP", "DOWN", "LEFT", "RIGHT", "OK",
+    "STOP", "REC", "ERASE", "LIST", "MENU", "HOME", "PLAY",
+    "S_UP", "S_DOWN", "VOL_UP", "VOL_DOWN",
+] + [f"BIT{i}" for i in range(20)]
+
 
 def win_to_wsl_path(p: Path) -> str:
     """Convert a Windows path like C:\\Users\\... to /mnt/c/Users/..."""
@@ -210,7 +219,10 @@ class UartClient:
     def exec_shell(self, cmd: str, wait_s: float = 0.4) -> str:
         with self._lock:
             start_len = len(self._buf)
-        self.send(cmd.rstrip("\r\n") + "\r\n")
+        # CR only: the LS-100 shell executes on CR and a following LF
+        # poisons the next command ("no such a command"); DM-5 shell
+        # also accepts CR.
+        self.send(cmd.rstrip("\r\n") + "\r")
         time.sleep(wait_s)
         with self._lock:
             return self._buf[start_len:].decode("utf-8", errors="replace")
@@ -257,8 +269,13 @@ class DM5Emulator:
         boot_key: Optional[str] = None,
         trace_stderr: bool = False,
         start_paused: bool = False,
-        qemu_bin_wsl: str = "/home/robbie/src/dm5-qemu/build/qemu-system-arm",
+        machine: str = "olympus-dm5",
+        qemu_bin_wsl: Optional[str] = None,
     ) -> List[str]:
+        if qemu_bin_wsl is None:
+            qemu_bin_wsl = (os.environ.get("OLYMPUS_QEMU")
+                            or os.environ.get("LS100_QEMU")
+                            or "/home/robbie/src/dm5-qemu/build/qemu-system-arm")
         append_flags: List[str] = []
         if boot_mode == "sram":
             append_flags.append("boot=sram")
@@ -269,7 +286,7 @@ class DM5Emulator:
 
         qemu_args = [
             qemu_bin_wsl,
-            "-M", "olympus-dm5",
+            "-M", machine,
             "-accel", "tcg,tb-size=256",
             "-display", "none",
             "-kernel", win_to_wsl_path(fw_path),
@@ -306,6 +323,8 @@ class DM5Emulator:
         boot_key: Optional[str] = None,
         trace_stderr: bool = False,
         start_paused: bool = False,
+        machine: str = "olympus-dm5",
+        qemu_bin: Optional[str] = None,
         wait_ready_s: float = 30.0,
     ) -> Dict[str, Any]:
         cmd = self.build_qemu_cmd(
@@ -320,6 +339,8 @@ class DM5Emulator:
             boot_key=boot_key,
             trace_stderr=trace_stderr,
             start_paused=start_paused,
+            machine=machine,
+            qemu_bin_wsl=qemu_bin,
         )
         self.proc = subprocess.Popen(
             cmd,

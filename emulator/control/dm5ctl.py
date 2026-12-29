@@ -36,6 +36,7 @@ from dm5_protocol import (  # noqa: E402
     DEFAULT_QMP_PORT,
     DEFAULT_UART_PORT,
     DM5Emulator,
+    LS100_VALID_KEYS,
     VALID_KEYS,
 )
 
@@ -99,6 +100,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             boot_key=args.boot_key,
             trace_stderr=args.trace_stderr,
             start_paused=args.paused,
+            machine=args.machine,
         )
         creationflags = 0
         if os.name == "nt":
@@ -138,6 +140,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         boot_key=args.boot_key,
         trace_stderr=args.trace_stderr,
         start_paused=args.paused,
+        machine=args.machine,
     )
     _emit(status, args.json)
     print("Emulator running in foreground. Press Ctrl+C to stop.", file=sys.stderr)
@@ -246,6 +249,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--boot-key", default=None, help="Key held at reset (e.g. F1 for dual-boot Slot 2)")
     p_start.add_argument("--trace-stderr", action="store_true")
     p_start.add_argument("--paused", action="store_true")
+    p_start.add_argument("--machine", choices=["olympus-dm5", "olympus-ls100"],
+                         default="olympus-dm5")
     p_start.add_argument("--detach", action="store_true")
 
     sub.add_parser("stop", help="Shutdown running emulator")
@@ -301,7 +306,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "console":
         return cmd_console(args)
     if args.command == "key" and args.action == "list":
-        _emit({"keys": VALID_KEYS}, args.json)
+        _emit({"keys": VALID_KEYS, "ls100_keys": LS100_VALID_KEYS}, args.json)
         return 0
 
     emu = _connect(args)

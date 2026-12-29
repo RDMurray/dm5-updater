@@ -52,7 +52,11 @@ verified independently in the LS-100 binary.
   power-off/suspend), 0x03/0x04 status/card-detect (bit0 active-low,
   verified CARD IN/OUT), 0x05–0x08 GPIO data, 0x0A–0x0D direction,
   0x46/0x47/0x49/0x4C backlight PWM (0x49 duty ramp), 0x52 ADC ctrl,
-  0x55/0x62 ADC results (battery thresholds in FUN_30073746).
+  0x55 main battery ADC (5-sample average in FUN_3002fa02: <0x5a
+  power-off FUN_3002f8f0, <0x86 "Battery low" state; model returns
+  0xA0 healthy, inference — 0x80 measured to trigger Battery low),
+  0x62 second ADC channel (thresholds in FUN_30073746, not read at
+  boot).
 - Storage: internal eMMC (4 GB published) + microSD, FAT12/16/32.
   Factory layout: p0 raw firmware LBA 1, 130,945 sectors; B: system
   LBA 131,295, 1,048,353 sectors (FAT16 on hardware); user LBA

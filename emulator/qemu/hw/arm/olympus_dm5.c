@@ -1460,11 +1460,18 @@ static void dm5_apb_write(void *opaque, hwaddr offset, uint64_t value, unsigned 
                      *    reg 1; returning 0 hangs power-off forever.
                      *    Other bits (VBUS/DCIN/card/hold inputs, exact
                      *    mapping unknown) read 0 = not asserted.
-                     *  reg 0x62: battery ADC, 5-sample averaged in
-                     *    FUN_30073746; <0x5e critical, >=0x76 full.
-                     *    0x70 = healthy charge (inference).
-                     *  reg 0x55: second ADC channel (volume), mid-scale
-                     *    0x80 (inference). */
+                     *  reg 0x62: second ADC channel, 5-sample averaged
+                     *    in FUN_30073746; <0x5e critical, >=0x76 full.
+                     *    0x70 = healthy charge (inference). Not read at
+                     *    boot (bus-traced).
+                     *  reg 0x55: main battery ADC, 5-sample averaged in
+                     *    FUN_3002fa02 (ADC ctrl reg 0x52 |= 1 first);
+                     *    average <0x5a runs the power-off sequence
+                     *    FUN_3002f8f0, <0x86 enters the "Battery low"
+                     *    state (ClrActiveLCD, display sleep, keys
+                     *    ignored). 0xA0 = healthy charge (inference;
+                     *    0x80 was measured to trigger Battery low,
+                     *    0x90/0xFF rest at the Time & Date wizard). */
                     if (reg_addr == 0x01U) {
                         rv |= 0x01U;
                     } else if (reg_addr == 0x62U) {
@@ -1474,7 +1481,7 @@ static void dm5_apb_write(void *opaque, hwaddr offset, uint64_t value, unsigned 
                          * (traced); that is a convert/start strobe, not
                          * data, so reads return the ADC value, not the
                          * stored write. */
-                        rv = 0x80U;
+                        rv = 0xA0U;
                     }
                 }
                 s->spi_rx[ch] = rv;

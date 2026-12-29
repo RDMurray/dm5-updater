@@ -137,7 +137,7 @@ static const Firmware FW[] = {
      "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9",
      49221632,
      "4104d0e736eab8a80bbe2e3ca867aff9e59de1d7d7b361a7642b182b0cc7cd8c"},
-    {"ls100-1.40", "1.40", "LS-100 1.40 (local file or cache)", 16438284,
+    {"ls100-1.40", "1.40", "LS-100 1.40 (download automatically)", 16438284,
      "8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3",
      17559552,
      "4f16993cdf6308341e77c362a35b643ca4a479ab36c3ad5018cb2b2ef1c266a3",
@@ -254,20 +254,45 @@ static vector<unsigned char> extract(const vector<unsigned char> &source,
     throw Error("Extracted firmware failed SHA-256 verification");
   return image;
 }
-static vector<unsigned char> download() {
+struct DownloadSource {
+  const char *host;
+  const char *path;
+};
+// Stock installers fetched automatically when no local file is selected.
+// The downloaded bytes are still verified against the profile's installer
+// and firmware SHA-256 hashes in extract() before anything is staged.
+static const DownloadSource *download_source(const Firmware &f) {
+  static const DownloadSource dm5_151{
+      "web.archive.org",
+      "/web/20210323204504id_/https://cs.olympus-imaging.jp/"
+      "en/support/imsg/npls/download/software/dm5/files/"
+      "DM4_5_FWUPDATE_V151.exe"};
+  // Olympus no longer offers the LS-100 1.40 installer; preserved copy:
+  // https://archive.org/details/olympus-ls-100-firmware-v140
+  static const DownloadSource ls100_140{
+      "archive.org",
+      "/download/olympus-ls-100-firmware-v140/LS100_FWUPDATE_V140.exe"};
+  if (string(f.selector) == "1.51")
+    return &dm5_151;
+  if (string(f.selector) == "ls100-1.40")
+    return &ls100_140;
+  return nullptr;
+}
+static vector<unsigned char> download(const Firmware &f) {
+  const DownloadSource *source = download_source(f);
+  if (!source)
+    throw Error(string("Select a local installer or firmware image for ") +
+                f.label);
   HINTERNET s =
       WinHttpOpen(L"DM5 Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!s)
     throw Error("Cannot initialize download");
+  wstring host = widen(source->host), path = widen(source->path);
   HINTERNET c =
-      WinHttpConnect(s, L"web.archive.org", INTERNET_DEFAULT_HTTPS_PORT, 0);
+      WinHttpConnect(s, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
   HINTERNET r = c ? WinHttpOpenRequest(
-                        c, L"GET",
-                        L"/web/20210323204504id_/https://cs.olympus-imaging.jp/"
-                        L"en/support/imsg/npls/download/software/dm5/files/"
-                        L"DM4_5_FWUPDATE_V151.exe",
-                        nullptr, WINHTTP_NO_REFERER,
+                        c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
                   : nullptr;
   vector<unsigned char> b;
@@ -290,7 +315,7 @@ static vector<unsigned char> download() {
     }
     if (!available)
       break;
-    if (b.size() + available > FW[0].installer_size) {
+    if (b.size() + available > f.installer_size) {
       ok = false;
       break;
     }
@@ -347,11 +372,11 @@ static vector<unsigned char> firmware(const Firmware &f,
         return b;
     } catch (...) {
     }
-    if (string(f.selector) != "1.51")
+    if (!download_source(f))
       throw Error(string("Select a local installer or firmware image for ") +
                   f.label);
   }
-  auto b = extract(source.empty() ? download() : readfile(source), f);
+  auto b = extract(source.empty() ? download(f) : readfile(source), f);
   wstring tmp = p + L".tmp";
   writefile(tmp, b);
   check(MoveFileExW(tmp.c_str(), p.c_str(),

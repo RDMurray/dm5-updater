@@ -91,6 +91,7 @@ python emulator/control/dm5ctl.py stop
 wsl -d Ubuntu -- bash -lc 'sed "s/\x0d$//" /mnt/c/Users/robbie/src/dm5-project/emulator/qemu/sync_and_build.sh | bash'
 
 # Headless Ghidra 12.2 peripheral analysis (operates on build/ghidra_work copy)
+# See emulator/ghidra/README.md to rebuild build/ghidra_v151 from build/v151/st1/res251.bin
 powershell -ExecutionPolicy Bypass -File emulator/ghidra/run_analysis.ps1
 ```
 

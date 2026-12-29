@@ -1,0 +1,10 @@
+address	mode	evidence
+304313f0	A	arm-tail-call-target
+30431478	A	arm-tail-call-target
+304314b4	A	arm-tail-call-target
+30431578	A	arm-tail-standalone-return
+304315a0	A	arm-tail-call-target
+30431600	A	arm-tail-call-target
+30431694	A	arm-tail-standalone-tailcall
+304316c4	A	arm-tail-call-target
+304316d8	A	arm-tail-pointer-run

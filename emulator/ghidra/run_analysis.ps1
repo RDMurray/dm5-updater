@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if (-not $SrcProjDir) {
-    $SrcProjDir = Join-Path $RepoRoot "build\ghidra_src"
+    $SrcProjDir = Join-Path $RepoRoot "build\ghidra_v151"
 }
 $WorkProjDir = Join-Path $RepoRoot "build\ghidra_work"
 $ScriptDir = Join-Path $PSScriptRoot "scripts"

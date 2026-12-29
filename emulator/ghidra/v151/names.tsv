@@ -1,0 +1,178 @@
+address	file_offset	mode	name	evidence
+30000044	001044	A	irq_vector_dispatch	SDRAM vector slot branches here
+300000e0	0010e0	A	sdram_reset_vector_target	Reset vector literal at file offset 0x1020
+30004344	005344	T	TrgtRdrTsk	Task loop and repeated TrgtRdrTsk diagnostics
+300180b4	0190b4	T	DSSInitialize	DSSInitialize diagnostics and DSSCORE task registration
+3001832a	01932a	T	DssFinalize	DssFinalize not-initialized diagnostic
+300183a0	0193a0	T	DssDecodeFile	Repeated DssDecodeFile diagnostics
+30018612	019612	T	DssEncodeFile	Repeated DssEncodeFile diagnostics
+30018b0c	019b0c	T	DssEncryptFile	Repeated DssEncryptFile diagnostics
+30019c30	01ac30	T	DssSwapAdjacentBytes	Byte loads and stores in alternating positions
+30019c4a	01ac4a	T	DssEncryptFileProc	Repeated DssEncryptFileProc diagnostics and matched v1.30 code
+3001a382	01b382	T	DssDecryptFileProc	Repeated DssDecryptFileProc diagnostics and matched v1.30 code
+3001ab56	01bb56	T	DssCoreTsk	Function pointer in DSSCORE task registration and repeated diagnostics
+3001ba98	01ca98	T	DssCryptGenerateSalt	Corresponds to v1.30 salt function
+3001bad8	01cad8	T	DssCryptInitEncrypt	Calls the encrypt-side key derivation
+3001bb22	01cb22	T	DssCryptInitDecrypt	Calls the decrypt-side key derivation
+3001bb6c	01cb6c	T	DssCryptEncrypt	Calls the encrypt stream loop
+3001bb90	01cb90	T	DssCryptDecrypt	Calls the decrypt stream loop
+3001bbea	01cbea	T	strcasecmp_dss	Applies lowercase conversion to both input bytes before comparison
+3001dc88	01ec88	T	DssDeriveEncryptKey	Matching v1.30 encrypt-side KDF and call from init
+3001dcda	01ecda	T	DssDeriveDecryptKey	Matching v1.30 decrypt-side KDF and call from init
+3001dd2c	01ed2c	T	DssAesEncryptStream	Matching v1.30 payload loop and encrypt caller
+3001dd98	01ed98	T	DssAesDecryptStream	Matching v1.30 payload loop and decrypt caller
+3001e4f8	01f4f8	T	read_wave_file	Repeated RIFF and PCM diagnostics with the function name
+30023cd8	024cd8	T	DssAesExpandKey	Matching v1.30 AES schedule and key-size dispatch
+3002677e	02777e	T	DssMixKeyAndCheckValue	Matching v1.30 key-mix function
+300350dc	0360dc	T	start_update_worker_once	Claims one-byte startup state before invoking worker initialization
+300350fa	0360fa	T	stop_update_worker_once	Clears one-byte startup state before worker shutdown
+30035118	036118	T	request_program_update	Called after the eMMC boot Step2 message
+30035ab0	036ab0	T	setup_storage_disk	Called with separate eMMC and mSD inputs by mount_update_storage
+3003605c	03705c	T	mmcDriverInit	Called directly after its diagnostic in setup_update_filesystem
+300360ea	0370ea	T	mmcDriverExit	Called after its exit diagnostic during update storage teardown
+300361e2	0371e2	T	mmcDriverFileIf	Called with storage request structure after the matching diagnostic
+30039ff8	03aff8	T	start_update_worker	Calls initialization that creates UPDATE task and event flags
+3003a000	03b000	T	stop_update_worker	Calls cleanup that deletes UPDATE task and event flags
+3003a008	03b008	T	program_firmware_file	Event 4 file reader issues chunked requests to mmcDriverFileIf
+3003a126	03b126	T	prepare_programming_filesystem	Setup FileSystem diagnostic in the update worker call chain
+3003a312	03b312	T	unmount_programming_filesystem	disk_unmount diagnostic in the update worker call chain
+3003a48a	03b48a	T	update_worker_task	Task entry pointer in UPDATE descriptor, waits for request and sets completion
+3003a964	03b964	T	init_update_worker_creates_flags	Creates request/completion event flags and registers UPDATE task
+3003a9c6	03b9c6	T	cleanup_update_worker	Deletes task and releases both event flags
+3003c0b6	03d0b6	T	TrgtRdrRun	Repeated TrgtRdrRun diagnostics
+3003c116	03d116	T	TrgtRdrFreeMessage	TrgtRdrFreeMessage error diagnostic
+30044c28	045c28	T	tolower_ascii	Uses ctype table flag then maps uppercase ASCII into lowercase
+3008d3a0	08e3a0	A	disable_mmu_and_jump_to_boot	Clears SCTLR.M and later branches to boot mapping
+300a1ffc	0a2ffc	A	svc_exception_entry	SDRAM SVC-vector target extracts the service immediate from the instruction
+300b525c	0b625c	A	switch_translation_table	CP15 TTBR and context ID writes
+300b5288	0b6288	A	read_translation_table_base1	CP15 read of TTBR1
+300c4678	0c5678	A	tk_get_cpr	T-Kernel SVC #6 wrapper with matching function code 0x80140300
+300c46b0	0c56b0	A	tk_set_cpr	T-Kernel SVC #6 wrapper with matching function code 0x80150300
+300ce210	0cf210	A	tk_ras_tex	T-Kernel SVC #6 wrapper with matching function code 0x801b0200
+300ce240	0cf240	A	tk_ref_alm	T-Kernel SVC #6 wrapper with matching function code 0x80620200
+300ce270	0cf270	A	tk_ref_cyc	T-Kernel SVC #6 wrapper with matching function code 0x805d0200
+300ce2a0	0cf2a0	A	tk_ref_mpl	T-Kernel SVC #6 wrapper with matching function code 0x804f0200
+300ce2d0	0cf2d0	A	tk_ref_mtx	T-Kernel SVC #6 wrapper with matching function code 0x80310200
+300ce300	0cf300	A	tk_ref_sem	T-Kernel SVC #6 wrapper with matching function code 0x802c0200
+300ce330	0cf330	A	tk_ref_tex	T-Kernel SVC #6 wrapper with matching function code 0x801d0200
+300ce360	0cf360	A	tk_rsm_tsk	T-Kernel SVC #6 wrapper with matching function code 0x801f0100
+300ce388	0cf388	A	tk_sus_tsk	T-Kernel SVC #6 wrapper with matching function code 0x801e0100
+3012e588	12f588	A	firmware_malloc	Wrapper matches v1.30 allocation helper
+3012e5d4	12f5d4	A	firmware_free	Wrapper matches v1.30 deallocation helper
+3012e5e8	12f5e8	A	tk_cre_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80010100
+3012e610	12f610	A	tk_sta_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80030200
+3012ec74	12fc74	A	tk_dly_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80580100
+3012f8c4	1308c4	T	update_log_printf	Repeated format strings in the eMMC update path
+30134970	135970	A	tk_slp_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80210100
+30135850	136850	T	strlen_thumb	NUL-terminated byte count loop
+30135898	136898	A	memcpy_arm_aligned	Source-to-destination byte and word copies
+30136454	137454	A	zero_fill	Clears a variable-length range starting at the destination
+3013651c	13751c	A	__ARM_common_switch8	Matches ARM byte jump table helper and Ghidra switch8_r3 call fixup
+30136818	137818	T	memcmp_thumb	Byte comparison with an aligned word fast path in matching v1.30 code
+3013991c	13a91c	A	tk_wai_flg	T-Kernel SVC #6 wrapper with matching function code 0x80360500
+3013996c	13a96c	A	tk_set_flg	T-Kernel SVC #6 wrapper with matching function code 0x80340200
+301399f8	13a9f8	T	update_snprintf	Bounded formatting used for destination and log buffers
+3014164c	14264c	A	tk_rcv_mbx	T-Kernel SVC #6 wrapper with matching function code 0x803b0300
+30141684	142684	A	tk_get_mpf	T-Kernel SVC #6 wrapper with matching function code 0x80520300
+301416bc	1426bc	A	tk_snd_mbx	T-Kernel SVC #6 wrapper with matching function code 0x803a0200
+30141710	142710	A	tk_rel_mpf	T-Kernel SVC #6 wrapper with matching function code 0x80530200
+30141740	142740	A	tk_ter_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80060100
+30141768	142768	A	tk_del_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80020100
+30141790	142790	A	tk_def_int	T-Kernel SVC #6 wrapper with matching function code 0x80490200
+301417c0	1427c0	A	tk_cre_flg	T-Kernel SVC #6 wrapper with matching function code 0x80320100
+30142018	143018	A	tk_cre_mpf	T-Kernel SVC #6 wrapper with matching function code 0x80500100
+30142040	143040	A	tk_cre_mbx	T-Kernel SVC #6 wrapper with matching function code 0x80380100
+30142068	143068	A	tk_del_mbx	T-Kernel SVC #6 wrapper with matching function code 0x80390100
+30142090	143090	A	tk_del_mpf	T-Kernel SVC #6 wrapper with matching function code 0x80510100
+301420b8	1430b8	A	tk_del_flg	T-Kernel SVC #6 wrapper with matching function code 0x80330100
+30144a80	145a80	A	tk_get_mpl	T-Kernel SVC #6 wrapper with matching function code 0x804d0400
+30144ac4	145ac4	A	tk_rel_mpl	T-Kernel SVC #6 wrapper with matching function code 0x804e0200
+30144af4	145af4	A	memcpy_arm_wide	Matching v1.30 copy routine called during DSS AES setup
+30147406	148406	T	firmware_fopen	Matched v1.30 API and source/destination open calls
+301474c4	1484c4	T	firmware_fclose	Matched v1.30 API and both update file close calls
+301474ea	1484ea	T	firmware_fwrite	Matched v1.30 API and update buffer writes
+3014752e	14852e	T	firmware_fread	Matched v1.30 API and update buffer reads
+30147a7a	148a7a	T	firmware_fseek	Matched v1.30 API and file position change
+30147d64	148d64	T	query_program_file_metadata	Receives file handle and stack out-structure whose first word is used as file length
+30147dac	148dac	T	firmware_feof	Matched v1.30 API and update copy loop termination
+30148182	149182	T	firmware_fstat	Matched v1.30 API used to query file metadata
+3014d574	14e574	A	tk_get_otm	T-Kernel SVC #6 wrapper with matching function code 0x80570100
+30153bac	154bac	A	tk_wup_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80220100
+301594a8	15a4a8	T	restore_backup_info	Called after UpdateDefaultInfo_BKPINF diagnostic
+301599b0	15a9b0	A	memset_arm	Replicates the byte argument to a word before branching to fill loop
+3015caac	15daac	A	tk_wai_sem	T-Kernel SVC #6 wrapper with matching function code 0x802b0300
+3015cae4	15dae4	A	tk_sig_sem	T-Kernel SVC #6 wrapper with matching function code 0x802a0200
+3015cb14	15db14	A	tk_cre_cyc	T-Kernel SVC #6 wrapper with matching function code 0x80590100
+3015cb3c	15db3c	A	tk_cre_sem	T-Kernel SVC #6 wrapper with matching function code 0x80280100
+3015cb64	15db64	A	tk_del_cyc	T-Kernel SVC #6 wrapper with matching function code 0x805a0100
+3015cb8c	15db8c	A	tk_del_sem	T-Kernel SVC #6 wrapper with matching function code 0x80290100
+301b7740	1b8740	T	f_mkfs	Called directly after its diagnostic in emmc_boot_update
+301bd940	1be940	T	RsvEV_SendEventMessage	Repeated RsvEV_SendEventMeaage timer diagnostics use that spelling
+301bdc7c	1bec7c	T	RsvEV_SendPendingMessage	Repeated RsvEV_SendPendingMeaage timer diagnostics use that spelling
+301c6040	1c7040	T	unmount_update_volumes	Requests unmount before the upper-level filesystem teardown
+301c6082	1c7082	T	unmount_update_storage	Called after Close FileSystem and then calls ITF_FileSystemEnd and mmcDriverExit
+301c60c4	1c70c4	T	strlen_update	Counts bytes until NUL in a path argument
+301c60d8	1c70d8	T	ensure_update_destination_dirs	Walks slash-separated prefixes and opens or creates destination directories
+301c6150	1c7150	T	build_system_path	Used for the destination path in copy_update_files
+301c6184	1c7184	T	build_update_source_path	Used for the source path in copy_update_files
+301c61b8	1c71b8	T	copy_update_files	Builds per-file paths and copies through firmware file I/O
+301c6464	1c7464	T	mount_update_storage	Logs disk_mount followed by eMMC and mSD setup
+301c64ca	1c74ca	T	setup_update_filesystem	Setup FileSystem diagnostic and initialization calls
+301c663e	1c763e	T	emmc_boot_update	eMMC Boot Start diagnostic then formatting and program-update steps
+301c6878	1c7878	T	restore_update_defaults	UpdateDefaultInfo_BKPINF diagnostic and restore call
+301e6502	1e7502	T	disk_mount	Called after disk_mount diagnostic in mount_update_storage
+301e65a8	1e75a8	T	disk_unmount	Called immediately after its diagnostic from the update worker
+301f91f4	1fa1f4	T	ITF_FileSystemEnd	Called after its diagnostic during update storage teardown
+301f9212	1fa212	T	ITF_FileSystemInit	Called directly after its diagnostic in setup_update_filesystem
+301fe884	1ff884	T	dss_log_printf	Repeated DSS variadic format strings and matching call arguments
+301ff356	200356	T	usbmng_device_detach	Repeated usbmng_device_detach diagnostics during USB teardown
+3020b680	20c680	A	tk_unl_mtx	T-Kernel SVC #6 wrapper with matching function code 0x80300100
+3020b6a8	20c6a8	A	tk_loc_mtx	T-Kernel SVC #6 wrapper with matching function code 0x802f0200
+30214496	215496	T	TrgtCtrlBeginUpdateRequest	Display-control diagnostics identify the function
+3021469c	21569c	T	TrgtCtrlEndUpdateRequest	Display-control diagnostics identify the function
+302146ec	2156ec	T	TrgtCtrlSetColorKey	Display-control diagnostics identify the function
+302148c2	2158c2	T	TrgtCtrlSetAlpha	Display-control diagnostics identify the function
+30214c80	215c80	T	TrgtCtrlEnableLayer	Display-control diagnostics identify the function
+30214e82	215e82	T	TrgtCtrlChangeStage	Display-control diagnostics identify the function
+30215074	216074	T	TrgtCtrlRedraw	Display-control diagnostics identify the function
+302152fc	2162fc	T	TrgtCtrlEnableUpdate	Display-control diagnostics identify the function
+302432c8	2442c8	A	stringmap_reader_ObjClose	Matching entry and exit diagnostics for the string-map reader
+302b2d74	2b3d74	A	tk_ref_flg	T-Kernel SVC #6 wrapper with matching function code 0x80370200
+302e9a04	2eaa04	A	tk_ref_mpf	T-Kernel SVC #6 wrapper with matching function code 0x80540200
+30300040	301040	A	tk_get_tim	T-Kernel SVC #6 wrapper with matching function code 0x80560100
+30300068	301068	A	tk_ref_sys	T-Kernel SVC #6 wrapper with matching function code 0x80640100
+30310fa4	311fa4	A	tk_sta_alm	T-Kernel SVC #6 wrapper with matching function code 0x80600200
+30312344	313344	A	tk_stp_alm	T-Kernel SVC #6 wrapper with matching function code 0x80610100
+30312564	313564	A	tk_svc6	ARM SVC #6 trampoline used by named T-Kernel packet wrappers
+30312c64	313c64	A	tk_cre_alm	T-Kernel SVC #6 wrapper with matching function code 0x805e0100
+30312c8c	313c8c	A	tk_del_alm	T-Kernel SVC #6 wrapper with matching function code 0x805f0100
+303153b8	3163b8	A	tk_can_wup	T-Kernel SVC #6 wrapper with matching function code 0x80230100
+303153e0	3163e0	A	tk_sta_cyc	T-Kernel SVC #6 wrapper with matching function code 0x805b0100
+30315408	316408	A	tk_stp_cyc	T-Kernel SVC #6 wrapper with matching function code 0x805c0100
+30319718	31a718	A	tk_ref_mbf	T-Kernel SVC #6 wrapper with matching function code 0x80410200
+30319a04	31aa04	A	tk_dis_wai	T-Kernel SVC #6 wrapper with matching function code 0x80260200
+3032175c	32275c	A	tk_clr_flg	T-Kernel SVC #6 wrapper with matching function code 0x80350200
+30325e54	326e54	A	tk_ref_mbx	T-Kernel SVC #6 wrapper with matching function code 0x803c0200
+30325e84	326e84	A	tk_ref_tsk	T-Kernel SVC #6 wrapper with matching function code 0x80170200
+30325eb4	326eb4	A	tk_snd_mbf	T-Kernel SVC #6 wrapper with matching function code 0x803f0400
+30325ef8	326ef8	A	tk_sig_tev	T-Kernel SVC #6 wrapper with matching function code 0x80240200
+30325f28	326f28	A	tk_wai_tev	T-Kernel SVC #6 wrapper with matching function code 0x80250200
+3032889c	32989c	A	tk_get_tsp	T-Kernel SVC #6 wrapper with matching function code 0x800e0200
+303288cc	3298cc	A	tk_set_tsp	T-Kernel SVC #6 wrapper with matching function code 0x800f0200
+3032897c	32997c	A	tk_cre_mpl	T-Kernel SVC #6 wrapper with matching function code 0x804b0100
+303289c8	3299c8	A	tk_del_mpl	T-Kernel SVC #6 wrapper with matching function code 0x804c0100
+303289f0	3299f0	A	tk_cre_mtx	T-Kernel SVC #6 wrapper with matching function code 0x802d0100
+30328a18	329a18	A	tk_del_mtx	T-Kernel SVC #6 wrapper with matching function code 0x802e0100
+3033e74c	33f74c	A	tk_cre_mbf	T-Kernel SVC #6 wrapper with matching function code 0x803d0100
+3033e774	33f774	A	tk_del_mbf	T-Kernel SVC #6 wrapper with matching function code 0x803e0100
+3033e79c	33f79c	A	tk_rcv_mbf	T-Kernel SVC #6 wrapper with matching function code 0x80400300
+303fcb2c	3fdb2c	A	LoadModelFiles	Diagnostic names the function and describes speech model loading
+304313f0	4323f0	A	scan_utf8_prefix	UTF-8 lead-byte length table and continuation-byte checks
+a0000000	000000	A	boot_reset	Startup call chain and boot-image loader entry
+a0000078	000078	A	boot_reset_cp15	Clears cache and TLB and configures CP15 control
+a0000148	000148	A	boot_copy_words	Copies the startup routine to its destination
+a00001e4	0001e4	A	boot_init_clock_pll	PLL MMIO at 0xc0110000 with lock polling
+a00005f0	0005f0	A	boot_configure_bus_controller	MMIO at 0xc0140000
+a00008fc	0008fc	A	boot_configure_address_windows	MMIO at 0x2fff0000
+a0000ad4	000ad4	A	boot_init_storage_controller	Startup storage MMIO at 0xc00a2000 and 0xc00a1000
+a0000d08	000d08	A	boot_load_sdram_image	Reads into SDRAM at 0x30000000 and conditionally transfers control

@@ -1,0 +1,4 @@
+block	start	end	bytes	decoded_bytes	function_bytes
+sdram_code	30000000	304316df	4396768	3777678	3777646
+sdram_data	304316e0	30df040b	10218796	0	0
+boot_image	a0000000	a0000fff	4096	1936	1936

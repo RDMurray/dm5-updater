@@ -37,6 +37,12 @@ python emulator/ui/dm5_ui.py
 ```
 On the very first boot of a newly built `emmc_v151.img`, allow ~10 seconds for the firmware to initialize its `DTBase` folder database on `C:/` (subsequent boots reuse the persisted image and start faster).
 
+By default (matching hardware), `dm5-ui` boots dual-boot **Slot 2 (Folder Mode)** when `build/t2020_firm_folder_mode.bin` and `build/emmc_folder_mode.img` exist (falling back to stock Slot 1 otherwise). To explicitly boot unmodified stock Slot 1 (via `F1` recovery on the dual-boot image):
+```powershell
+python emulator/ui/dm5_ui.py --slot1
+```
+You can also pass explicit dual-boot / SD flags (`--slot2`, `--fw`, `--emmc`, `--sd`, `--boot-mode sram`, `--boot-key F1`), or switch between **Slot 1 (Stock)** and **Slot 2 (Folder Mode)** from the `BOOT:` bar inside the UI window (when `dm5-ui` owns the QEMU process).
+
 To attach to an already-running background emulator instead of auto-launching QEMU:
 ```powershell
 python emulator/ui/dm5_ui.py --connect

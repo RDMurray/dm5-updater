@@ -50,6 +50,64 @@ def _default_emmc() -> Path:
     return REPO_ROOT / "build/emmc_v151.img"
 
 
+def _default_slot2_fw() -> Path:
+    return REPO_ROOT / "build/t2020_firm_folder_mode.bin"
+
+
+def _default_slot2_emmc() -> Path:
+    return REPO_ROOT / "build/emmc_folder_mode.img"
+
+
+def _default_sd() -> Path:
+    return REPO_ROOT / "build/sd_test.img"
+
+
+def _resolve_slot_launch_cfg(
+    slot: int,
+    base_cfg: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build QEMU launch parameters for Slot 1 (stock) or Slot 2 (Folder Mode)."""
+    slot2_fw = _default_slot2_fw()
+    slot2_emmc = _default_slot2_emmc()
+    sd = base_cfg.get("sd_path")
+    if sd is None and _default_sd().exists():
+        sd = _default_sd()
+
+    if slot == 2:
+        fw = base_cfg.get("slot2_fw") or slot2_fw
+        emmc = base_cfg.get("slot2_emmc") or slot2_emmc
+        return {
+            "slot": 2,
+            "fw_path": fw,
+            "emmc_path": emmc if emmc.exists() else None,
+            "sd_path": sd if (sd is not None and sd.exists()) else None,
+            "boot_mode": "sram",
+            "boot_key": None,
+        }
+
+    # Slot 1: if a Folder Mode dual-boot image is available, boot it via F1 recovery path;
+    # otherwise boot unmodified stock res251.bin directly.
+    fw2 = base_cfg.get("slot2_fw") or slot2_fw
+    emmc2 = base_cfg.get("slot2_emmc") or slot2_emmc
+    if fw2.exists() and emmc2.exists() and base_cfg.get("use_dualboot_for_slot1", True):
+        return {
+            "slot": 1,
+            "fw_path": fw2,
+            "emmc_path": emmc2,
+            "sd_path": sd if (sd is not None and sd.exists()) else None,
+            "boot_mode": "sram",
+            "boot_key": "F1",
+        }
+    return {
+        "slot": 1,
+        "fw_path": base_cfg.get("stock_fw") or _default_fw(),
+        "emmc_path": base_cfg.get("stock_emmc") or _default_emmc(),
+        "sd_path": sd if (sd is not None and sd.exists()) else None,
+        "boot_mode": "sdram",
+        "boot_key": None,
+    }
+
+
 def load_keymap(path: Optional[Path] = None) -> Dict[str, Any]:
     kp = path or (UI_DIR / "keymap.json")
     return json.loads(kp.read_text(encoding="utf-8"))
@@ -65,6 +123,8 @@ class DM5DesktopUI:
         owns_qemu: bool,
         scale: int = 2,
         keymap_path: Optional[Path] = None,
+        launch_cfg: Optional[Dict[str, Any]] = None,
+        base_cfg: Optional[Dict[str, Any]] = None,
     ):
         self.root = root
         self.emu = emu
@@ -73,6 +133,11 @@ class DM5DesktopUI:
         self.keymap = load_keymap(keymap_path)
         self.key_bindings: Dict[str, str] = self.keymap.get("keys", {})
         self.switch_bindings: Dict[str, str] = self.keymap.get("switches", {})
+        self._launch_cfg: Dict[str, Any] = dict(launch_cfg or {})
+        self._base_cfg: Dict[str, Any] = dict(base_cfg or {})
+        self._active_slot: Optional[int] = self._launch_cfg.get("slot")
+        self._rebooting = False
+        self._reboot_status: Optional[str] = None
 
         self.player = WinMMPlayer(sample_rate=44100, channels=2)
         self._stop = threading.Event()
@@ -210,6 +275,29 @@ class DM5DesktopUI:
         )
         self.btn_console.pack(side=tk.RIGHT, padx=2)
 
+        # Footer boot slot switcher (only active when dm5-ui owns the QEMU process)
+        boot_bar = tk.Frame(body, bg="#22262e")
+        boot_bar.pack(fill=tk.X, pady=(2, 2))
+        tk.Label(
+            boot_bar, text="BOOT:", fg="#9aa4b2", bg="#22262e",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        self.btn_slot1 = tk.Button(
+            boot_bar, text="Slot 1 (Stock)", command=lambda: self._reboot_to_slot(1),
+            bg="#2e3440", fg="#d8dee9", relief=tk.FLAT, padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"),
+            state=tk.NORMAL if self.owns_qemu else tk.DISABLED,
+        )
+        self.btn_slot1.pack(side=tk.LEFT, padx=2)
+        self.btn_slot2 = tk.Button(
+            boot_bar, text="Slot 2 (Folder Mode)", command=lambda: self._reboot_to_slot(2),
+            bg="#2e3440", fg="#d8dee9", relief=tk.FLAT, padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"),
+            state=tk.NORMAL if self.owns_qemu else tk.DISABLED,
+        )
+        self.btn_slot2.pack(side=tk.LEFT, padx=2)
+        self._update_slot_indicators()
+
         # Footer status line
         self.lbl_status = tk.Label(
             body,
@@ -297,11 +385,94 @@ class DM5DesktopUI:
         # FIFO queue guarantees key_down and key_up never reorder
         self._input_q.put(("key", (key_name, down)))
 
+    def _update_slot_indicators(self) -> None:
+        if self._active_slot == 2:
+            self.root.title("Olympus DM-5 Emulator [Slot 2: Folder Mode]")
+            self.btn_slot1.configure(bg="#2e3440", fg="#d8dee9")
+            self.btn_slot2.configure(bg="#5e81ac", fg="#ffffff")
+        elif self._active_slot == 1:
+            self.root.title("Olympus DM-5 Emulator [Slot 1: Stock]")
+            self.btn_slot1.configure(bg="#5e81ac", fg="#ffffff")
+            self.btn_slot2.configure(bg="#2e3440", fg="#d8dee9")
+        else:
+            self.root.title("Olympus DM-5 Emulator")
+            self.btn_slot1.configure(bg="#2e3440", fg="#d8dee9")
+            self.btn_slot2.configure(bg="#2e3440", fg="#d8dee9")
+
+    def _reboot_to_slot(self, slot: int) -> None:
+        if not self.owns_qemu or self._rebooting:
+            return
+        cfg = _resolve_slot_launch_cfg(slot, self._base_cfg)
+        fw_path: Path = cfg["fw_path"]
+        if not fw_path.exists():
+            self._reboot_status = f"Missing firmware: {fw_path.name}"
+            return
+        if slot == 2 and cfg["emmc_path"] is None:
+            self._reboot_status = f"Missing eMMC image: {_default_slot2_emmc().name}"
+            return
+
+        self._rebooting = True
+        self._reboot_status = f"Rebooting into Slot {slot}..."
+        self.btn_slot1.configure(state=tk.DISABLED)
+        self.btn_slot2.configure(state=tk.DISABLED)
+        # Drain any queued keys so nothing stale fires into the new boot
+        while not self._input_q.empty():
+            try:
+                self._input_q.get_nowait()
+            except queue.Empty:
+                break
+
+        def _do_reboot() -> None:
+            try:
+                self.player.flush_if_stale(0.0)
+                self.emu.close(terminate=True)
+                self.emu.uart.read_all(clear=True)
+                self.emu.launch(
+                    fw_path=cfg["fw_path"],
+                    emmc_path=cfg["emmc_path"],
+                    sd_path=cfg["sd_path"],
+                    boot_mode=cfg["boot_mode"],
+                    boot_key=cfg["boot_key"],
+                )
+                with self._lock:
+                    self._launch_cfg = cfg
+                    self._active_slot = slot
+                    self._latest_fb_hash = None
+                    self._latest_rgba = None
+                    self._frame_dirty = False
+                    self._latest_status = {}
+                    self._speed_ticks0 = None
+                    self._uart_reset_pending = True
+                    self._reboot_status = None
+            except Exception as exc:
+                with self._lock:
+                    self._reboot_status = f"Reboot failed: {exc}"
+            finally:
+                self._rebooting = False
+                self.root.after(0, self._finish_reboot_ui)
+
+        threading.Thread(target=_do_reboot, daemon=True).start()
+
+    def _finish_reboot_ui(self) -> None:
+        if getattr(self, "_uart_reset_pending", False):
+            self._uart_reset_pending = False
+            self._uart_cursor = 0
+            self.txt_uart.delete("1.0", tk.END)
+            blank = Image.new("RGBA", (self.lcd_w, self.lcd_h), (0, 0, 0, 255))
+            self._photo = ImageTk.PhotoImage(blank)
+            self.canvas.itemconfigure(self._img_id, image=self._photo)
+        self._update_slot_indicators()
+        if self.owns_qemu:
+            self.btn_slot1.configure(state=tk.NORMAL)
+            self.btn_slot2.configure(state=tk.NORMAL)
+
     def _input_worker(self) -> None:
         while not self._stop.is_set():
             try:
                 kind, payload = self._input_q.get(timeout=0.1)
             except queue.Empty:
+                continue
+            if self._rebooting:
                 continue
             try:
                 if kind == "key":
@@ -356,6 +527,9 @@ class DM5DesktopUI:
         """Background thread polling PCM audio (~65 Hz) and dirty-checked LCD frames (~33 Hz)."""
         tick = 0
         while not self._stop.is_set():
+            if self._rebooting:
+                time.sleep(0.05)
+                continue
             t0 = time.monotonic()
             try:
                 # Drain all pending audio chunks to keep real-time playback smooth
@@ -428,18 +602,23 @@ class DM5DesktopUI:
         self.lbl_rec_led.configure(fg="#ff4d4f" if (leds & 1) else "#4c566a")
         self.lbl_play_led.configure(fg="#a3e635" if (leds & 2) else "#4c566a")
 
-        audio_kb = int(st.get("audio_bytes", 0)) // 1024
-        self.lbl_status.configure(
-            text=f"LCD {w}x{h} | {self._fps:4.1f} Hz | {self._speed_x:.2f}x | ticks {ticks} | audio {audio_kb} KB"
-        )
+        if self._reboot_status:
+            self.lbl_status.configure(text=self._reboot_status)
+        else:
+            audio_kb = int(st.get("audio_bytes", 0)) // 1024
+            slot_tag = f"Slot {self._active_slot} | " if self._active_slot in (1, 2) else ""
+            self.lbl_status.configure(
+                text=f"{slot_tag}LCD {w}x{h} | {self._fps:4.1f} Hz | {self._speed_x:.2f}x | ticks {ticks} | audio {audio_kb} KB"
+            )
 
         # Append any new UART0 log output to the shell drawer
-        uart_txt = self.emu.uart.read_all()
-        if len(uart_txt) > self._uart_cursor:
-            delta = uart_txt[self._uart_cursor :]
-            self._uart_cursor = len(uart_txt)
-            self.txt_uart.insert(tk.END, delta)
-            self.txt_uart.see(tk.END)
+        if not self._rebooting:
+            uart_txt = self.emu.uart.read_all()
+            if len(uart_txt) > self._uart_cursor:
+                delta = uart_txt[self._uart_cursor :]
+                self._uart_cursor = len(uart_txt)
+                self.txt_uart.insert(tk.END, delta)
+                self.txt_uart.see(tk.END)
 
         self.root.after(30, self._ui_refresh)
 
@@ -453,8 +632,19 @@ class DM5DesktopUI:
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="dm5-ui", description="Olympus DM-5 Emulator Desktop UI")
     ap.add_argument("--connect", action="store_true", help="Attach to already-running DM-5 emulator")
-    ap.add_argument("--fw", type=Path, default=_default_fw(), help="Unmodified DM-5 firmware binary")
-    ap.add_argument("--emmc", type=Path, default=_default_emmc(), help="Virtual eMMC raw disk image")
+    ap.add_argument(
+        "--slot1", action="store_true",
+        help="Boot unmodified stock Slot 1 instead of the default Slot 2 (Folder Mode)",
+    )
+    ap.add_argument(
+        "--slot2", action="store_true",
+        help="Boot dual-boot Slot 2 (Folder Mode; default when Slot 2 images exist in build/)",
+    )
+    ap.add_argument("--fw", type=Path, default=None, help="DM-5 firmware binary (stock or dual-boot)")
+    ap.add_argument("--emmc", type=Path, default=None, help="Virtual eMMC raw disk image")
+    ap.add_argument("--sd", type=Path, default=None, help="Optional raw FAT32 microSD image attached to SDHI0 (D:)")
+    ap.add_argument("--boot-mode", choices=["sdram", "sram"], default=None, help="Boot mode (use 'sram' for dual-boot)")
+    ap.add_argument("--boot-key", default=None, help="Key held at reset (e.g. F1 for Slot 1 recovery on Folder Mode image)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--qmp-port", type=int, default=DEFAULT_QMP_PORT)
     ap.add_argument("--uart-port", type=int, default=DEFAULT_UART_PORT)
@@ -463,6 +653,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--keymap", type=Path, default=None, help="Custom keymap.json path")
     args = ap.parse_args(argv)
 
+    explicit_launch = any(
+        x is not None for x in (args.fw, args.emmc, args.boot_mode, args.boot_key)
+    )
+    has_slot2 = _default_slot2_fw().exists() and _default_slot2_emmc().exists()
+    use_slot2 = (args.slot2 or (not args.slot1 and not explicit_launch and has_slot2))
+
+    sd_path = args.sd
+    if sd_path is None and (use_slot2 or (args.slot1 and has_slot2)) and _default_sd().exists():
+        sd_path = _default_sd()
+
+    base_cfg: Dict[str, Any] = {
+        "stock_fw": _default_fw(),
+        "stock_emmc": _default_emmc(),
+        "slot2_fw": args.fw if (use_slot2 and args.fw is not None) else _default_slot2_fw(),
+        "slot2_emmc": args.emmc if (use_slot2 and args.emmc is not None) else _default_slot2_emmc(),
+        "sd_path": sd_path,
+        "use_dualboot_for_slot1": True,
+    }
+
     emu = DM5Emulator(
         host=args.host,
         qmp_port=args.qmp_port,
@@ -470,14 +679,56 @@ def main(argv: Optional[list[str]] = None) -> int:
         ctl_port=args.ctl_port,
     )
     owns_qemu = False
+    launch_cfg: Dict[str, Any] = {}
     if args.connect:
         emu.connect_existing()
     else:
-        emu.launch(fw_path=args.fw, emmc_path=args.emmc)
+        if args.slot1 and not explicit_launch:
+            launch_cfg = _resolve_slot_launch_cfg(1, base_cfg)
+        elif use_slot2:
+            launch_cfg = _resolve_slot_launch_cfg(2, base_cfg)
+            if args.boot_mode is not None:
+                launch_cfg["boot_mode"] = args.boot_mode
+            if args.boot_key is not None:
+                launch_cfg["boot_key"] = args.boot_key
+                if args.boot_key.upper() == "F1":
+                    launch_cfg["slot"] = 1
+        else:
+            fw = args.fw or _default_fw()
+            emmc = args.emmc or _default_emmc()
+            boot_mode = args.boot_mode or "sdram"
+            boot_key = args.boot_key
+            slot = 1
+            if boot_mode == "sram" and not boot_key:
+                slot = 2
+            launch_cfg = {
+                "slot": slot,
+                "fw_path": fw,
+                "emmc_path": emmc,
+                "sd_path": sd_path,
+                "boot_mode": boot_mode,
+                "boot_key": boot_key,
+            }
+
+        emu.launch(
+            fw_path=launch_cfg["fw_path"],
+            emmc_path=launch_cfg["emmc_path"],
+            sd_path=launch_cfg["sd_path"],
+            boot_mode=launch_cfg["boot_mode"],
+            boot_key=launch_cfg["boot_key"],
+        )
         owns_qemu = True
 
     root = tk.Tk()
-    DM5DesktopUI(root=root, emu=emu, owns_qemu=owns_qemu, scale=args.scale, keymap_path=args.keymap)
+    DM5DesktopUI(
+        root=root,
+        emu=emu,
+        owns_qemu=owns_qemu,
+        scale=args.scale,
+        keymap_path=args.keymap,
+        launch_cfg=launch_cfg,
+        base_cfg=base_cfg,
+    )
     root.mainloop()
     return 0
 

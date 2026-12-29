@@ -29,6 +29,20 @@ verified independently in the LS-100 binary.
   Second I2C0 slave **0x09** (identity unknown): init 0x04=0x80,
   0x11=0x0C, 0x12=0xFF; reg 0x11 RMW enable bits in play/rec paths.
   EMMA DSP `.em1` modules in `B:/system/omf/`.
+- **DSP IPC (idsp driver, verified v1.40)**: 3-channel descriptor array
+  in BSS at **0x3188b970**, stride 0x68 (+0 ch, +4 tx hdr ptr, +8 rx
+  hdr ptr, +0xc/+0x10 tx count/size, +0x14 tx data ptrs, +0x34/+0x38
+  rx count/size, +0x3c rx data ptrs, +0x5c queue, +0x64 semaphore;
+  literal at 0x30167758 beside IPC trigger 0xC002003C at 0x3016775c;
+  channel init FUN_30167e9e, tx trigger FUN_301674d4, ISR FUN_30167ba0
+  reads 0xC002C030 / clears via 0xC002005C, bits 0-2 tx-ack, 3-5 rx).
+  DSP reset release is a write of 0 to 0xC0110000 (FUN_30167cbe).
+  `B:/system/omf/` (omf_config.bin + .em1) is factory content: the
+  update package does not carry it and the update engine only copies
+  `D:/system/update/omf` -> `B:/system/omf` when staged. Without
+  omf_config.bin, OMX_Init fails before any DSP IPC. Emulator images
+  populate it via `build_emmc_image.py --device ls100 --omf-dir ...`
+  (DM-5 st2 omf files work as a stand-in; DSP execution is HLE).
 - **SBPRC sub-processor**: always-on power/charge/key-int/backlight +
   57-pin GPIO expander (phantom 48/24 V, input select, gain, LCD/USB
   reset, LEDs…). Register read/write via **SPI0** (word

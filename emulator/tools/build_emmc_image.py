@@ -532,19 +532,48 @@ LS100_B_LBA, LS100_B_SECTORS = 131295, 1048353      # B: system (FAT16 on HW)
 LS100_USER_LBA = 1187840                            # user, resized to disk on HW
 
 
+def _ls100_omf_files(omf_dir: Path) -> List[Tuple[str, bytes]]:
+    """Collect (name, payload) for B:/system/omf from `omf_dir`.
+
+    Either a directory of named files (omf_config.bin, omf_dsp.em1, ...)
+    or a DM-5-style st2 resource directory (res250.bin manifest + resNNN
+    .bin files), in which case only its omf/* entries are taken. The
+    LS-100 update package does not carry omf files (they are factory
+    B: content; the update engine only copies D:/system/update/omf ->
+    B:/system/omf when staged), and OMX_Init fails without
+    B:/system/omf/omf_config.bin, so an emulator image needs them from
+    somewhere: a dump of a real LS-100 B:, or DM-5 st2 omf files as a
+    stand-in (same OMF framework/module set; DSP execution is HLE).
+    """
+    if (omf_dir / "res250.bin").exists():
+        out = []
+        for res_id, expected_size, rel_path in parse_st2_manifest(omf_dir):
+            if not rel_path.startswith("omf/"):
+                continue
+            payload = (omf_dir / f"res{res_id}.bin").read_bytes()
+            if len(payload) != expected_size:
+                raise ValueError(f"Size mismatch for {rel_path}")
+            out.append((rel_path[len("omf/"):], payload))
+        return out
+    return [(p.name, p.read_bytes()) for p in sorted(omf_dir.iterdir())
+            if p.is_file() and p.name.startswith("omf_")]
+
+
 def build_ls100_emmc_image(
     firmware_path: Path,
     output_path: Path,
     user_sectors: int = 262144,
     extra_user_dir: Optional[Path] = None,
+    omf_dir: Optional[Path] = None,
 ) -> dict:
     """Build LS-100 eMMC image with factory partition LBAs.
 
     B:/user are FAT32 here (builder limitation; hardware B: is FAT16) and
     the user partition is truncated to `user_sectors` for emulator use --
     MBR start LBAs match hardware, sizes for B: match, user size does not.
-    Resource files (omf/alarm/guide/manual) are embedded in the firmware
-    image and staged by the update engine, so B: starts near-empty.
+    B: starts near-empty unless `omf_dir` supplies B:/system/omf files
+    (see _ls100_omf_files); without omf_config.bin the firmware prints
+    "AudCtrlInitialize : OMX_Init failed." and audio stays uninitialised.
     """
     fw_bytes = firmware_path.read_bytes()
     fw_sectors = (len(fw_bytes) + SECTOR_SIZE - 1) // SECTOR_SIZE
@@ -558,6 +587,11 @@ def build_ls100_emmc_image(
     for d in ["system", "system/update", "system/omf", "system/img",
               "system/checker", "system/alarm"]:
         part_b.mkdir(d)
+    omf_files = []
+    if omf_dir is not None:
+        for name, payload in _ls100_omf_files(Path(omf_dir)):
+            part_b.add_file(f"system/omf/{name}", payload)
+            omf_files.append(name)
     part_user = Fat32Partition(user_sectors, "OLYMPUS_LS100", LS100_USER_LBA)
     for folder in ["RECORDER"] + [f"RECORDER/FOLDER_{c}" for c in "ABCDEFG"] + \
             ["System", "System/Update"]:
@@ -594,6 +628,7 @@ def build_ls100_emmc_image(
         "firmware": str(firmware_path), "firmware_bytes": len(fw_bytes),
         "firmware_sha256": hashlib.sha256(fw_bytes).hexdigest(),
         "user_file_count": user_files,
+        "omf_files": omf_files,
         "part_p0_lba": LS100_P0_LBA, "part_b_lba": LS100_B_LBA,
         "part_user_lba": LS100_USER_LBA,
     }
@@ -611,6 +646,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--st2-dir", type=Path, default=default_st2, help="Path to extracted st2 directory")
     ap.add_argument("--no-st2", action="store_true", help="Do not populate st2 files")
     ap.add_argument("--user-dir", type=Path, default=None, help="Optional directory copied onto C:/")
+    ap.add_argument("--omf-dir", type=Path, default=None,
+                    help="LS-100 only: directory of omf_* files (or DM-5 st2 dir) "
+                         "to populate B:/system/omf; needed for OMX_Init")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Output raw eMMC image path")
     ap.add_argument(
         "--region",
@@ -630,7 +668,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         info = build_ls100_emmc_image(
             firmware_path=args.fw or repo / "build/ls100/st1/t4018_firm.bin",
             output_path=args.output or repo / "build/emmc_ls100.img",
-            extra_user_dir=args.user_dir)
+            extra_user_dir=args.user_dir, omf_dir=args.omf_dir)
         print(json.dumps(info, indent=2) if args.json else
               f"Built {info['output']} ({info['total_bytes'] // (1024*1024)} MiB)")
         return 0

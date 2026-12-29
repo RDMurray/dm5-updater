@@ -27,16 +27,26 @@ class TestLS100Boot(unittest.TestCase):
 
     def test_stock_and_dualboot_slots(self):
         import build_dualboot_image as db, build_emmc_image as be
+        # B:/system/omf is factory content the LS-100 update package does
+        # not carry; without omf_config.bin OMX_Init fails. DM-5 st2 omf
+        # files are the stand-in when available (DSP execution is HLE).
+        omf_dir = next((p for p in (REPO / "build/v130/st2",
+                                    REPO / "build/v151/st2")
+                        if (p / "res250.bin").exists()), None)
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             dual = td / "dual.bin"
             db.build_dualboot_firmware(FW, dual, device="ls100")
             emmc = td / "emmc.img"
-            be.build_ls100_emmc_image(dual, emmc, user_sectors=65536)
+            be.build_ls100_emmc_image(dual, emmc, user_sectors=65536,
+                                      omf_dir=omf_dir)
             for append in ("boot=sram", "boot=sram bootkey=F1"):
                 out = self.boot(dual, emmc, append)
                 self.assertIn("Olympus Imaging build  110908-01", out)
                 self.assertIn("GEAL START", out)
+                if omf_dir is not None:
+                    self.assertNotIn("OMX_Init failed", out)
+                    self.assertNotIn("AudCtrlInitialize Failed", out)
 
 if __name__ == "__main__":
     unittest.main()

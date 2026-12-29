@@ -11,11 +11,28 @@ from pathlib import Path
 from dm5_linux import FAT_TYPES, Linux, StagingError
 from dm5_scsi import PREPARE, Recorder, SgTransport, UncertainCompletion, UpdateError
 
-IMAGES = {
-    (14242828, "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9"): "1.30",
-    (14619660, "d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b"): "1.51",
+# Device profiles: E0 0B DeviceID is the detection key (LS-100 USB PID
+# unknown; any Olympus MSC volume is probed and gated by DeviceID).
+DEVICES = {
+    "dm5": {
+        "label": "Olympus DM-5", "device_id": 21,
+        "filename": "t2020_firm.bin", "part1_max_bytes": 137086 * 512,
+        "images": {
+            (14242828, "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9"): "1.30",
+            (14619660, "d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b"): "1.51",
+        },
+    },
+    "ls100": {
+        "label": "Olympus LS-100", "device_id": 29,
+        "filename": "t4018_firm.bin", "part1_max_bytes": 130945 * 512,
+        "images": {
+            (16438284, "8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3"): "1.40",
+        },
+    },
 }
-PART1_MAX_BYTES = 137086 * 512  # 70,188,032 B (real DM-5 Partition 1 limit before B: at LBA 137,088)
+DEVICE_BY_ID = {profile["device_id"]: name for name, profile in DEVICES.items()}
+IMAGES = DEVICES["dm5"]["images"]
+PART1_MAX_BYTES = DEVICES["dm5"]["part1_max_bytes"]
 SDRAM_RESET_VECTOR = b"\x18\xf0\x9f\xe5"  # ldr pc, [pc, #0x18]
 
 
@@ -24,13 +41,19 @@ class Firmware:
     version: str
     digest: str
     data: bytes
+    device: str = "dm5"
+
+    @property
+    def filename(self):
+        return DEVICES[self.device]["filename"]
 
 
-def validate_custom_firmware(data):
-    if len(data) <= 0x1004 or len(data) > PART1_MAX_BYTES:
+def validate_custom_firmware(data, device="dm5"):
+    cap = DEVICES[device]["part1_max_bytes"]
+    if len(data) <= 0x1004 or len(data) > cap:
         raise UpdateError(
             f"custom firmware size ({len(data)} bytes) must be between 4,101 and "
-            f"{PART1_MAX_BYTES} bytes (Partition 1 capacity)"
+            f"{cap} bytes (Partition 1 capacity)"
         )
     if data[3] != 0xEB:
         raise UpdateError("custom firmware failed sanity check: missing ARM Stage-1 branch at offset 0x0")
@@ -38,23 +61,33 @@ def validate_custom_firmware(data):
         raise UpdateError("custom firmware failed sanity check: missing ARM SDRAM reset vector at offset 0x1000")
 
 
-def read_firmware(path, allow_custom=False):
-    max_read = PART1_MAX_BYTES if allow_custom else max(size for size, _ in IMAGES)
+def read_firmware(path, allow_custom=False, device=None):
+    profiles = [device] if device else list(DEVICES)
+    max_read = max(DEVICES[d]["part1_max_bytes"] if allow_custom
+                   else max(size for size, _ in DEVICES[d]["images"])
+                   for d in profiles)
     try:
         with path.open("rb") as stream:
             data = stream.read(max_read + 1)
     except OSError as exc:
         raise UpdateError(f"reading firmware {path}: {exc}") from exc
     digest = hashlib.sha256(data).hexdigest()
-    version = IMAGES.get((len(data), digest))
-    if version is not None:
-        return Firmware(version, digest, data)
+    for name in profiles:
+        version = DEVICES[name]["images"].get((len(data), digest))
+        if version is not None:
+            return Firmware(version, digest, data, device=name)
     if not allow_custom:
-        raise UpdateError("firmware size or SHA-256 does not match the 1.30 or 1.51 image")
-    validate_custom_firmware(data)
+        known = ", ".join(f"{DEVICES[d]['label']} "
+                          + "/".join(sorted(DEVICES[d]['images'].values()))
+                          for d in profiles)
+        raise UpdateError(f"firmware size or SHA-256 does not match a known image ({known})")
+    # Custom image: device must be explicit if it could fit either cap;
+    # default dm5 preserves historical behaviour.
+    custom_device = device or "dm5"
+    validate_custom_firmware(data, device=custom_device)
     print(f"dm5-update: WARNING: using custom unverified firmware image "
           f"({len(data)} bytes, SHA-256 {digest})", file=sys.stderr)
-    return Firmware("custom", digest, data)
+    return Firmware("custom", digest, data, device=custom_device)
 
 
 def discover(linux, transport, stack, requested, writable):
@@ -80,7 +113,12 @@ def discover(linux, transport, stack, requested, writable):
                     recorders[key] = None
                     handle = handle_stack.enter_context(transport.open(volume, writable))
                     recorder = Recorder(transport, handle)
-                    recorder.identify()
+                    device_id = recorder.identify()
+                    if device_id not in DEVICE_BY_ID:
+                        raise UpdateError(
+                            f"E0 0B model ID: unsupported Olympus device "
+                            f"{device_id} (expected DM-5=21 or LS-100=29)")
+                    recorder.device = DEVICE_BY_ID[device_id]
                     stack.enter_context(handle_stack.pop_all())
                     recorders[key] = recorder
             if recorders[key] is not None:
@@ -90,9 +128,9 @@ def discover(linux, transport, stack, requested, writable):
     if not eligible:
         target = f" at {requested}" if requested is not None else ""
         details = f" ({'; '.join(diagnostics)})" if diagnostics else ""
-        raise UpdateError(f"no matching mounted Olympus DM-5 FAT volume{target}{details}")
+        raise UpdateError(f"no matching mounted Olympus DM-5/LS-100 FAT volume{target}{details}")
     if len({volume.usb for volume, _ in eligible}) > 1:
-        raise UpdateError("multiple Olympus DM-5 recorders match; select one volume with --mount")
+        raise UpdateError("multiple Olympus recorders match; select one volume with --mount")
     return eligible
 
 
@@ -107,6 +145,12 @@ def choose_staging_volumes(eligible, firmware):
 
 
 def update(linux, eligible, firmware, sleep):
+    for volume, recorder in eligible:
+        if getattr(recorder, "device", "dm5") != firmware.device:
+            raise UpdateError(
+                f"firmware is for {DEVICES[firmware.device]['label']} but "
+                f"recorder at {volume.mount.path} is "
+                f"{DEVICES[recorder.device]['label']}; refusing to stage")
     staging_volumes = choose_staging_volumes(eligible, firmware)
     previous_recorder = None
     for index, (volume, recorder) in enumerate(staging_volumes):
@@ -150,6 +194,9 @@ def main(argv=None, *, linux=None, transport=None, sleep=time.sleep):
     probe = commands.add_parser("probe", help="identify mounted DM-5 volumes")
     install = commands.add_parser("update", help="stage and submit a verified firmware image")
     install.add_argument("--firmware", type=Path, required=True, metavar="FILE")
+    install.add_argument("--device", choices=sorted(DEVICES), default=None,
+                         help="target device (required to disambiguate custom images; "
+                              "stock images are recognised by SHA-256)")
     install.add_argument("--allow-custom-image", action="store_true",
                          help="allow flashing a custom/dual-boot firmware image (enforces Partition 1 bounds & header checks)")
     for command in (probe, install):
@@ -161,14 +208,15 @@ def main(argv=None, *, linux=None, transport=None, sleep=time.sleep):
     updating = args.command == "update"
     try:
         with (linux.lock() if updating else nullcontext()), ExitStack() as stack:
-            firmware = read_firmware(args.firmware, allow_custom=args.allow_custom_image) if updating else None
+            firmware = read_firmware(args.firmware, allow_custom=args.allow_custom_image, device=args.device) if updating else None
             requested = args.mount.resolve() if args.mount is not None else None
             eligible = discover(linux, transport, stack, requested, updating)
             if updating:
                 update(linux, eligible, firmware, sleep)
             else:
-                for volume, _ in eligible:
-                    print(f"Olympus DM-5 at {volume.mount.path} ({volume.sg_node}, "
+                for volume, recorder in eligible:
+                    label = DEVICES[getattr(recorder, "device", "dm5")]["label"]
+                    print(f"{label} at {volume.mount.path} ({volume.sg_node}, "
                           f"partition offset {volume.start_bytes} bytes)")
     except UncertainCompletion as exc:
         print(f"dm5-update: {exc}. Check the recorder before attempting another update.",

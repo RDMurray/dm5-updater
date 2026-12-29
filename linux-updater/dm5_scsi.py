@@ -186,13 +186,18 @@ class Recorder:
             raise UpdateError(f"{step}: short response ({len(response.data)} of {minimum} required bytes)")
         return response.data
 
-    def identify(self):
+    def identify(self, expected_id=None):
+        """Return E0 0B DeviceID (DM-5=21, LS-100=29); optionally enforce it."""
         inquiry = self.require_good("INQUIRY", INQUIRY, 256, 15)
         if inquiry[8:15] != b"OLYMPUS":
             raise UpdateError("INQUIRY: expected OLYMPUS vendor")
         model = self.require_good("E0 0B model ID", MODEL_ID, 256, 4)
-        if int.from_bytes(model[:4], "big") != 0x15:
-            raise UpdateError(f"E0 0B model ID: expected 00000015, got {model[:4].hex()}")
+        device_id = int.from_bytes(model[:4], "big")
+        if expected_id is not None and device_id != expected_id:
+            raise UpdateError(
+                f"E0 0B model ID: expected {expected_id:08x}, got {model[:4].hex()}")
+        self.device_id = device_id
+        return device_id
 
     def preflight(self):
         self.require_good("E0 02 preflight", PREFLIGHT_02, 256, 18)

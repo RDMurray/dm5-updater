@@ -1,0 +1,45 @@
+name: Windows tests
+
+on:
+  push:
+    paths:
+      - 'windows-updater/**'
+      - '.github/workflows/windows-tests.yml'
+  pull_request:
+    paths:
+      - 'windows-updater/**'
+      - '.github/workflows/windows-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build updater and tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S windows-updater -B windows-updater/build/msvc -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON
+          cmake --build windows-updater/build/msvc --config Release --parallel
+
+      # dm5-tests --keyboard covers keyboard navigation, the firmware
+      # selector binding, custom-image model/capacity checks, CLI parsing
+      # and installed-version verification. The installer-extraction mode
+      # needs the original Olympus installers, which are not in the repo.
+      - name: Run Windows tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir windows-updater/build/msvc -C Release --output-on-failure

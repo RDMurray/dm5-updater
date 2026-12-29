@@ -152,6 +152,7 @@ FW_THUMB_FN fat_stat_w,               0x301481ce
 FW_THUMB_FN fat_mkdir_w,              0x30147cc8
 FW_THUMB_FN fat_rmdir_w,              0x30147d16
 FW_THUMB_FN fat_unlink_w,             0x301479b4
+FW_THUMB_FN fat_rename_w,             0x30147aa6
 FW_THUMB_FN fw_fsremain,              0x30163cd2
 FW_THUMB_FN fw_sd_card_detect,        0x3016d2be
 FW_THUMB_FN fw_str_to_utf16,          0x30139a38

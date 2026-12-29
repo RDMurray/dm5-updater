@@ -186,6 +186,14 @@ void dm5_utf16_append_ascii(uint16_t *dst, size_t max_chars, const char *src) {
     if (len < max_chars) dst[len] = 0;
 }
 
+int dm5_utf16_cmp(const uint16_t *a, const uint16_t *b) {
+    while (*a && (*a == *b)) {
+        a++;
+        b++;
+    }
+    return (int)*a - (int)*b;
+}
+
 int dm5_utf16_casecmp(const uint16_t *a, const uint16_t *b) {
     while (*a && to_lower_u16(*a) == to_lower_u16(*b)) {
         a++;

@@ -359,33 +359,197 @@ int fs_browser_find_name(const uint16_t *name_w) {
     return -1;
 }
 
-int fs_browser_create_new_folder(uint16_t *out_name_w, size_t max_chars, int *out_new_idx) {
-    if (g_depth == 0 || !is_safe_user_path_w(g_cur_dir_w)) return -1;
+static int is_fat_invalid_char(uint16_t c) {
+    if (c < 0x20u) return 1;
+    switch (c) {
+    case '\\':
+    case '/':
+    case ':':
+    case '*':
+    case '?':
+    case '"':
+    case '<':
+    case '>':
+    case '|':
+        return 1;
+    default:
+        return 0;
+    }
+}
 
-    char cand[16];
-    uint16_t cand_w[16];
-    for (int num = 1; num <= 999; num++) {
-        update_snprintf(cand, sizeof(cand), "NEW_%03d", num);
-        dm5_ascii_to_utf16(cand_w, 16, cand);
+static int validate_fat_name_w(const uint16_t *raw_w,
+                               uint16_t *clean_w,
+                               size_t max_chars,
+                               char *err_msg,
+                               size_t err_sz) {
+    if (!raw_w || !clean_w || max_chars < 2) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Invalid name");
+        return -1;
+    }
 
-        dm5_utf16_copy(g_tmp_path_w, FMODE_MAX_PATH, g_cur_dir_w);
-        dm5_utf16_append_ascii(g_tmp_path_w, FMODE_MAX_PATH, "\\");
-        dm5_utf16_append(g_tmp_path_w, FMODE_MAX_PATH, cand_w);
-        dm5_path_slashes_to_backslashes(g_tmp_path_w);
+    /* Skip leading spaces */
+    size_t start = 0;
+    while (raw_w[start] == ' ') start++;
 
-        if (fat_stat_w(g_tmp_path_w, g_stat_buf) != 0) {
-            int rc = fat_mkdir_w(g_tmp_path_w);
-            if (rc != 0) return -2;
-            fs_browser_refresh();
-            if (out_name_w) dm5_utf16_copy(out_name_w, max_chars, cand_w);
-            if (out_new_idx) {
-                int idx = fs_browser_find_name(cand_w);
-                *out_new_idx = (idx >= 0) ? idx : 0;
+    size_t len = dm5_utf16_len(raw_w + start);
+    /* Trim trailing spaces and dots (illegal on FAT) */
+    while (len > 0 && (raw_w[start + len - 1] == ' ' || raw_w[start + len - 1] == '.')) {
+        len--;
+    }
+
+    if (len == 0) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Name cannot be empty");
+        return -1;
+    }
+    if (len >= FMODE_MAX_NAME || len >= max_chars) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Name too long");
+        return -1;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        uint16_t c = raw_w[start + i];
+        if (is_fat_invalid_char(c)) {
+            if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Invalid character");
+            return -1;
+        }
+        clean_w[i] = c;
+    }
+    clean_w[len] = 0;
+
+    if (is_protected_name_w(clean_w, g_depth)) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Reserved name");
+        return -1;
+    }
+
+    /* Verify resulting full path stays within firmware fat_*_w 255-char UTF-16 limit */
+    size_t full_len = dm5_utf16_len(g_cur_dir_w) + 1u + len;
+    if (full_len > 255u) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Name too long");
+        return -1;
+    }
+    return 0;
+}
+
+static void build_child_path_bs_w(uint16_t *out_w, size_t max_chars, const uint16_t *name_w) {
+    dm5_utf16_copy(out_w, max_chars, g_cur_dir_w);
+    dm5_utf16_append_ascii(out_w, max_chars, "\\");
+    dm5_utf16_append(out_w, max_chars, name_w);
+    dm5_path_slashes_to_backslashes(out_w);
+}
+
+int fs_browser_create_folder(const uint16_t *name_w, int *out_new_idx, char *err_msg, size_t err_sz) {
+    if (g_depth == 0 || !is_safe_user_path_w(g_cur_dir_w)) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Select a drive first");
+        return -1;
+    }
+
+    static uint16_t clean_w[FMODE_MAX_NAME];
+    if (validate_fat_name_w(name_w, clean_w, FMODE_MAX_NAME, err_msg, err_sz) != 0) {
+        return -1;
+    }
+
+    build_child_path_bs_w(g_tmp_path_w, FMODE_MAX_PATH, clean_w);
+    if (fat_stat_w(g_tmp_path_w, g_stat_buf) == 0) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Folder already exists");
+        return -2;
+    }
+
+    int rc = fat_mkdir_w(g_tmp_path_w);
+    if (rc != 0) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Create folder failed");
+        return -3;
+    }
+
+    fs_browser_refresh();
+    if (out_new_idx) {
+        int idx = fs_browser_find_name(clean_w);
+        *out_new_idx = (idx >= 0) ? idx : 0;
+    }
+    return 0;
+}
+
+int fs_browser_rename_entry(int idx, const uint16_t *new_name_w, int *out_new_idx, char *err_msg, size_t err_sz) {
+    if (g_depth == 0 || idx < 0 || idx >= g_entry_count) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Cannot rename drive");
+        return -1;
+    }
+    const FolderEntry *e = &g_entries[idx];
+    if (e->is_drive || is_protected_name_w(e->name_w, g_depth)) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Protected item");
+        return -1;
+    }
+
+    static uint16_t clean_w[FMODE_MAX_NAME];
+    if (validate_fat_name_w(new_name_w, clean_w, FMODE_MAX_NAME, err_msg, err_sz) != 0) {
+        return -1;
+    }
+
+    /* Exact match (including case): no-op success */
+    if (dm5_utf16_cmp(e->name_w, clean_w) == 0) {
+        if (out_new_idx) *out_new_idx = idx;
+        return 0;
+    }
+
+    static uint16_t old_path_w[FMODE_MAX_PATH];
+    static uint16_t new_path_w[FMODE_MAX_PATH];
+    build_child_path_bs_w(old_path_w, FMODE_MAX_PATH, e->name_w);
+    build_child_path_bs_w(new_path_w, FMODE_MAX_PATH, clean_w);
+
+    if (dm5_utf16_len(old_path_w) > 255u || dm5_utf16_len(new_path_w) > 255u) {
+        if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Name too long");
+        return -1;
+    }
+
+    int rc;
+    if (dm5_utf16_casecmp(e->name_w, clean_w) == 0) {
+        /* Case-only rename on FAT32: route via a unique temporary name so directory case updates. */
+        static uint16_t tmp_name_w[16];
+        static uint16_t tmp_path_w[FMODE_MAX_PATH];
+        int found_tmp = 0;
+        for (int n = 1; n <= 99; n++) {
+            char tmp_a[16];
+            update_snprintf(tmp_a, sizeof(tmp_a), "__DM5R%02d", n);
+            dm5_ascii_to_utf16(tmp_name_w, 16, tmp_a);
+            build_child_path_bs_w(tmp_path_w, FMODE_MAX_PATH, tmp_name_w);
+            if (dm5_utf16_len(tmp_path_w) <= 255u && fat_stat_w(tmp_path_w, g_stat_buf) != 0) {
+                found_tmp = 1;
+                break;
             }
-            return 0;
+        }
+        if (!found_tmp) {
+            if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Rename failed");
+            return -2;
+        }
+        rc = fat_rename_w(old_path_w, tmp_path_w);
+        if (rc != 0) {
+            if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Rename failed");
+            return -3;
+        }
+        rc = fat_rename_w(tmp_path_w, new_path_w);
+        if (rc != 0) {
+            /* Best-effort rollback to original name */
+            fat_rename_w(tmp_path_w, old_path_w);
+            if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Rename failed");
+            return -3;
+        }
+    } else {
+        if (fat_stat_w(new_path_w, g_stat_buf) == 0) {
+            if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Name already exists");
+            return -2;
+        }
+        rc = fat_rename_w(old_path_w, new_path_w);
+        if (rc != 0) {
+            if (err_msg && err_sz) update_snprintf(err_msg, err_sz, "Rename failed");
+            return -3;
         }
     }
-    return -3;
+
+    fs_browser_refresh();
+    if (out_new_idx) {
+        int new_idx = fs_browser_find_name(clean_w);
+        *out_new_idx = (new_idx >= 0) ? new_idx : 0;
+    }
+    return 0;
 }
 
 static int is_dir_empty_w(const uint16_t *dir_path_w) {

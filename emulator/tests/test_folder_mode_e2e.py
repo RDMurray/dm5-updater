@@ -382,29 +382,172 @@ class TestFolderModeE2E(unittest.TestCase):
             st_sub = _paced_shell(emu, "fmode status", wait_s=0.6)
             self.assertIn("depth=4", st_sub)
 
-            # F3 Context Menu -> OK (New Folder -> NEW_001) inside deep nested SD folder!
+            # F3 Context Menu -> OK (New Folder opens Voice-Guide text editor instead of auto-naming)
             emu.key_tap("F3", hold_ms=250)
             time.sleep(0.7)
             self.assertIn("state=1", _paced_shell(emu, "fmode status", wait_s=0.6))
             emu.key_tap("OK", hold_ms=250)
-            time.sleep(1.0)
-            ui_after_mk = _paced_shell(emu, "fmode ui", wait_s=0.8)
-            self.assertIn("NEW_001 (DIR)", ui_after_mk)
+            time.sleep(0.8)
+            self.assertIn("state=8", _paced_shell(emu, "fmode status", wait_s=0.6))
+            es0 = _paced_shell(emu, "fmode editstate", wait_s=0.6)
+            self.assertIn("active=1", es0)
+            self.assertIn("len=0", es0)
+            self.assertIn('text=""', es0)
 
-            # F2 Erase -> STOP (Cancel) -> NEW_001 preserved
+            # Empty name must be rejected while staying in the editor
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.6)
+            es_err = _paced_shell(emu, "fmode editstate", wait_s=0.6)
+            self.assertIn("active=1", es_err)
+            self.assertIn('err="Name cannot be empty"', es_err)
+
+            # Type "Ab1": F3->ABC, UP->'A', RIGHT, F3->123? No, cycle F3: abc->ABC->123->SYM->abc
+            emu.key_tap("F3", hold_ms=150)  # -> ABC
+            time.sleep(0.3)
+            emu.key_tap("UP", hold_ms=150)  # -> 'A' (spoken "capital A")
+            time.sleep(0.4)
+            es_a = _paced_shell(emu, "fmode editstate", wait_s=0.5)
+            self.assertIn('text="A"', es_a)
+            self.assertIn('spoken="capital A"', es_a)
+
+            emu.key_tap("RIGHT", hold_ms=150)  # -> append slot ("end")
+            time.sleep(0.3)
+            emu.key_tap("F3", hold_ms=150)  # -> 123
+            time.sleep(0.3)
+            emu.key_tap("F3", hold_ms=150)  # -> SYM
+            time.sleep(0.3)
+            emu.key_tap("F3", hold_ms=150)  # -> abc
+            time.sleep(0.3)
+            emu.key_tap("UP", hold_ms=150)  # -> 'a'
+            time.sleep(0.25)
+            emu.key_tap("UP", hold_ms=150)  # -> 'b'
+            time.sleep(0.25)
+            emu.key_tap("RIGHT", hold_ms=150)  # -> append slot
+            time.sleep(0.25)
+            emu.key_tap("F3", hold_ms=150)  # -> ABC
+            time.sleep(0.25)
+            emu.key_tap("F3", hold_ms=150)  # -> 123
+            time.sleep(0.25)
+            emu.key_tap("UP", hold_ms=150)  # -> '0'
+            time.sleep(0.25)
+            emu.key_tap("UP", hold_ms=150)  # -> '1'
+            time.sleep(0.35)
+
+            # VOICE button reads back full text, cursor char, and charset audibly
+            emu.audio_drain()
+            emu.key_tap("VOICE", hold_ms=200)
+            aud_ed = emu.record_audio_wav(Path(self._tmp.name) / "tts_edit_readback.wav", seconds=1.6)
+            self.assertGreater(aud_ed["peak"], 1500, "VOICE key in text editor must speak readback")
+            es_rb = _paced_shell(emu, "fmode editstate", wait_s=0.5)
+            self.assertIn('text="Ab1"', es_rb)
+            self.assertIn('spoken="Ab1, cursor at 1, numbers"', es_rb)
+
+            # Save new folder "Ab1"
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            self.assertIn("state=0", _paced_shell(emu, "fmode status", wait_s=0.6))
+            ui_after_mk = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("Ab1 (DIR)", ui_after_mk)
+            self.assertNotIn("NEW_001", ui_after_mk)
+
+            # Rename "Ab1" -> "Ab2" via Context Menu (F3 -> DOWN -> OK)
+            emu.key_tap("F3", hold_ms=250)
+            time.sleep(0.6)
+            emu.key_tap("DOWN", hold_ms=200)  # Rename
+            time.sleep(0.4)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.8)
+            es_ren = _paced_shell(emu, "fmode editstate", wait_s=0.6)
+            self.assertIn("active=1", es_ren)
+            self.assertIn('text="Ab1"', es_ren)
+
+            emu.key_tap("LEFT", hold_ms=150)  # move onto '1'
+            time.sleep(0.25)
+            emu.key_tap("F3", hold_ms=150)    # -> ABC
+            time.sleep(0.25)
+            emu.key_tap("F3", hold_ms=150)    # -> 123
+            time.sleep(0.25)
+            emu.key_tap("UP", hold_ms=150)    # '1' -> '2'
+            time.sleep(0.35)
+            self.assertIn('text="Ab2"', _paced_shell(emu, "fmode editstate", wait_s=0.5))
+
+            # STOP cancels rename, keeping "Ab1"
+            emu.key_tap("STOP", hold_ms=250)
+            time.sleep(0.7)
+            self.assertIn("Ab1 (DIR)", _paced_shell(emu, "fmode ui", wait_s=0.8))
+
+            # Rename "Ab1" -> "ab1" (case-only FAT32 rename!) and confirm
+            emu.key_tap("F3", hold_ms=250)
+            time.sleep(0.6)
+            emu.key_tap("DOWN", hold_ms=200)
+            time.sleep(0.4)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.7)
+            for _ in range(3):
+                emu.key_tap("LEFT", hold_ms=150)  # move to 'A'
+                time.sleep(0.25)
+            emu.key_tap("UP", hold_ms=150)  # 'A' not in abc -> 'a'
+            time.sleep(0.3)
+            self.assertIn('text="ab1"', _paced_shell(emu, "fmode editstate", wait_s=0.5))
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            ui_case = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("ab1 (DIR)", ui_case)
+
+            # Test F1 delete & F2 insert space on rename: "ab1" -> "b 1"
+            emu.key_tap("F3", hold_ms=250)
+            time.sleep(0.6)
+            emu.key_tap("DOWN", hold_ms=200)
+            time.sleep(0.4)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.7)
+            for _ in range(3):
+                emu.key_tap("LEFT", hold_ms=150)  # move to 'a'
+                time.sleep(0.25)
+            emu.key_tap("F1", hold_ms=150)  # delete 'a' -> "b1", cursor on 'b'
+            time.sleep(0.3)
+            emu.key_tap("RIGHT", hold_ms=150)  # move to '1'
+            time.sleep(0.25)
+            emu.key_tap("F2", hold_ms=150)  # insert space -> "b 1"
+            time.sleep(0.3)
+            self.assertIn('text="b 1"', _paced_shell(emu, "fmode editstate", wait_s=0.5))
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            ui_ren_dir = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("b 1 (DIR)", ui_ren_dir)
+
+            # F2 Erase -> STOP (Cancel) -> "b 1" preserved
             emu.key_tap("F2", hold_ms=250)
             time.sleep(0.7)
             self.assertIn("state=2", _paced_shell(emu, "fmode status", wait_s=0.6))
             emu.key_tap("STOP", hold_ms=250)
             time.sleep(0.7)
-            self.assertIn("NEW_001 (DIR)", _paced_shell(emu, "fmode ui", wait_s=0.8))
+            self.assertIn("b 1 (DIR)", _paced_shell(emu, "fmode ui", wait_s=0.8))
 
-            # F2 Erase -> OK (Confirm) -> NEW_001 removed
+            # F2 Erase -> OK (Confirm) -> "b 1" removed
             emu.key_tap("F2", hold_ms=250)
             time.sleep(0.7)
             emu.key_tap("OK", hold_ms=250)
             time.sleep(1.0)
-            self.assertNotIn("NEW_001", _paced_shell(emu, "fmode ui", wait_s=0.8))
+            self.assertNotIn("b 1", _paced_shell(emu, "fmode ui", wait_s=0.8))
+
+            # Rename audio file "deep_clip.wav" -> verifies .wav suffix is preserved automatically
+            emu.key_tap("F3", hold_ms=250)
+            time.sleep(0.6)
+            emu.key_tap("DOWN", hold_ms=200)
+            time.sleep(0.4)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.8)
+            es_wav = _paced_shell(emu, "fmode editstate", wait_s=0.6)
+            self.assertIn('text="deep_clip"', es_wav)
+            self.assertIn('suffix=".wav"', es_wav)
+            emu.key_tap("F1", hold_ms=150)  # delete 'p' -> "deep_cli"
+            time.sleep(0.3)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            ui_wav = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("deep_cli.wav (AUDIO)", ui_wav)
+            self.assertNotIn("deep_clip.wav", ui_wav)
 
             # F1 returns directly to Main Menu with Folder Mode focused (native Recorder parity)
             emu.key_tap("F1", hold_ms=250)

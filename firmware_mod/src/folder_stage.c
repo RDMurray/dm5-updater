@@ -13,6 +13,8 @@ static const uint16_t g_row_icons[10][2] = {
 static FolderModeState g_state = FMODE_STATE_BROWSE;
 static int             g_browse_cursor = 0;
 static int             g_delete_target_idx = -1;
+static int             g_rename_target_idx = -1;
+static uint16_t        g_rename_suffix_w[16];
 static int             g_ctx_from_playback = 0;
 static uint16_t        g_active_file_path_w[FMODE_MAX_PATH];
 static uint16_t        g_active_file_name_w[FMODE_MAX_NAME];
@@ -20,11 +22,14 @@ static uint16_t        g_active_file_name_w[FMODE_MAX_NAME];
 /* Static UI scratch buffers in .bss */
 static uint16_t        g_hdr_buf_w[160];
 static uint16_t        g_row_buf_w[10][128];
+static uint16_t        g_edit_rows_w[TEXT_EDIT_MAX_ROWS][128];
 static char            g_msg_buf[160];
 
 /* Context Menu items */
-static const char *g_browse_ctx_items[4] = {
+#define BROWSE_CTX_COUNT 5
+static const char *g_browse_ctx_items[BROWSE_CTX_COUNT] = {
     "New Folder",
+    "Rename",
     "Switch Drive",
     "Storage Info",
     "Cancel",
@@ -165,13 +170,22 @@ static void render_screen(void) {
         }
     } else if (g_state == FMODE_STATE_CONTEXT_MENU) {
         set_header_ascii("Context Menu");
-        int count = g_ctx_from_playback ? 2 : 4;
+        int count = g_ctx_from_playback ? 2 : BROWSE_CTX_COUNT;
         const char **items = g_ctx_from_playback ? g_play_ctx_items : g_browse_ctx_items;
         int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
         for (int r = 0; r < count; r++) {
             uint16_t tmp[48];
             dm5_ascii_to_utf16(tmp, 48, items[r]);
             render_row(r, tmp, r == cur, 0);
+        }
+    } else if (g_state == FMODE_STATE_TEXT_EDIT) {
+        int count = 0;
+        int hi = 1;
+        text_editor_render(g_hdr_buf_w, 158, g_edit_rows_w, &count, &hi);
+        set_header_utf16(g_hdr_buf_w);
+        configure_list_widget(count, hi);
+        for (int r = 0; r < count; r++) {
+            render_row(r, g_edit_rows_w[r], r == hi, 0);
         }
     } else if (g_state == FMODE_STATE_CONFIRM_DELETE) {
         set_header_ascii("Confirm Erase");
@@ -293,10 +307,138 @@ void fmode_force_stop_media(void) {
 static void open_context_menu(int from_playback) {
     g_ctx_from_playback = from_playback;
     g_state = FMODE_STATE_CONTEXT_MENU;
-    int count = from_playback ? 2 : 4;
+    int count = from_playback ? 2 : BROWSE_CTX_COUNT;
     configure_list_widget(count, 0);
     render_screen();
     fmode_tts_speak_ascii(from_playback ? g_play_ctx_items[0] : g_browse_ctx_items[0]);
+}
+
+static void editor_on_redraw(void) {
+    if (g_state == FMODE_STATE_TEXT_EDIT) {
+        render_screen();
+    }
+}
+
+static void editor_on_cancel(void) {
+    fw_geal_beep(8);
+    enter_browse_state(g_browse_cursor, 0);
+    fmode_tts_speak_ascii("Cancelled");
+}
+
+static int editor_commit_new_folder(const uint16_t *full_name_w, char *err_msg, size_t err_sz) {
+    int new_idx = 0;
+    int rc = fs_browser_create_folder(full_name_w, &new_idx, err_msg, err_sz);
+    if (rc != 0) {
+        return rc;
+    }
+    text_editor_close();
+    fw_geal_beep(2);
+    enter_browse_state(new_idx, 0);
+    const FolderEntry *e = fs_browser_entry(new_idx);
+    if (e) {
+        fmode_tts_speak_prefix_utf16("Created folder ", e->name_w);
+    } else {
+        fmode_tts_speak_ascii("Folder created");
+    }
+    return 0;
+}
+
+static int editor_commit_rename(const uint16_t *full_name_w, char *err_msg, size_t err_sz) {
+    /* Guard against empty audio-file stem when preserving extension suffix */
+    if (g_rename_suffix_w[0] != 0) {
+        size_t full_len = dm5_utf16_len(full_name_w);
+        size_t suf_len = dm5_utf16_len(g_rename_suffix_w);
+        if (full_len <= suf_len) {
+            update_snprintf(err_msg, err_sz, "Name cannot be empty");
+            return -1;
+        }
+    }
+    int new_idx = 0;
+    int rc = fs_browser_rename_entry(g_rename_target_idx, full_name_w, &new_idx, err_msg, err_sz);
+    if (rc != 0) {
+        return rc;
+    }
+    text_editor_close();
+    fw_geal_beep(2);
+    enter_browse_state(new_idx, 0);
+    const FolderEntry *e = fs_browser_entry(new_idx);
+    if (e) {
+        fmode_tts_speak_prefix_utf16("Renamed to ", e->name_w);
+    } else {
+        fmode_tts_speak_ascii("Renamed");
+    }
+    return 0;
+}
+
+static const TextEditCallbacks k_new_folder_cbs = {
+    editor_commit_new_folder,
+    editor_on_cancel,
+    editor_on_redraw,
+};
+
+static const TextEditCallbacks k_rename_cbs = {
+    editor_commit_rename,
+    editor_on_cancel,
+    editor_on_redraw,
+};
+
+static void open_new_folder_editor(void) {
+    if (fs_browser_depth() == 0) {
+        enter_browse_state(g_browse_cursor, 0);
+        fmode_tts_speak_ascii("Select a drive first");
+        return;
+    }
+    g_rename_suffix_w[0] = 0;
+    g_state = FMODE_STATE_TEXT_EDIT;
+    text_editor_open("New Folder", NULL, NULL, FMODE_MAX_NAME - 1u,
+                     TEXT_EDIT_SET_LOWER, &k_new_folder_cbs);
+}
+
+static void open_rename_editor(int target_idx) {
+    if (fs_browser_depth() == 0) {
+        enter_browse_state(g_browse_cursor, 0);
+        fmode_tts_speak_ascii("Cannot rename drive");
+        return;
+    }
+    if (fs_browser_count() == 0) {
+        enter_browse_state(0, 0);
+        fmode_tts_speak_ascii("No item selected");
+        return;
+    }
+    const FolderEntry *e = fs_browser_entry(target_idx);
+    if (!e || e->is_drive) {
+        enter_browse_state(g_browse_cursor, 0);
+        fmode_tts_speak_ascii("Cannot rename drive");
+        return;
+    }
+
+    uint16_t stem_w[FMODE_MAX_NAME];
+    dm5_utf16_copy(stem_w, FMODE_MAX_NAME, e->name_w);
+    g_rename_suffix_w[0] = 0;
+
+    char title[48];
+    if (!e->is_dir && e->audio_fmt != AUDIO_FMT_NONE) {
+        size_t len = dm5_utf16_len(stem_w);
+        if (len >= 5u && stem_w[len - 4u] == '.') {
+            dm5_utf16_copy(g_rename_suffix_w, 16, stem_w + len - 4u);
+            stem_w[len - 4u] = 0;
+            char ext_a[8];
+            dm5_utf16_to_ascii(ext_a, sizeof(ext_a), g_rename_suffix_w);
+            update_snprintf(title, sizeof(title), "Rename (%s)", ext_a);
+        } else {
+            update_snprintf(title, sizeof(title), "Rename File");
+        }
+    } else {
+        update_snprintf(title, sizeof(title), "Rename Folder");
+    }
+
+    size_t suf_len = dm5_utf16_len(g_rename_suffix_w);
+    size_t max_stem = (FMODE_MAX_NAME - 1u > suf_len) ? (FMODE_MAX_NAME - 1u - suf_len) : 1u;
+
+    g_rename_target_idx = target_idx;
+    g_state = FMODE_STATE_TEXT_EDIT;
+    text_editor_open(title, stem_w, g_rename_suffix_w, max_stem,
+                     TEXT_EDIT_SET_LOWER, &k_rename_cbs);
 }
 
 static void open_delete_confirm(int target_idx) {
@@ -450,7 +592,7 @@ static void handle_browse_key(uint16_t key, int16_t *ev) {
 }
 
 static void handle_context_menu_key(uint16_t key, int16_t *ev) {
-    int count = g_ctx_from_playback ? 2 : 4;
+    int count = g_ctx_from_playback ? 2 : BROWSE_CTX_COUNT;
     const char **items = g_ctx_from_playback ? g_play_ctx_items : g_browse_ctx_items;
 
     switch (key) {
@@ -500,25 +642,15 @@ static void handle_context_menu_key(uint16_t key, int16_t *ev) {
         /* Browse Context Menu actions */
         if (sel == 0) {
             /* New Folder */
-            if (fs_browser_depth() == 0) {
-                enter_browse_state(g_browse_cursor, 0);
-                fmode_tts_speak_ascii("Select a drive first");
-            } else {
-                uint16_t new_name[32];
-                int new_idx = 0;
-                if (fs_browser_create_new_folder(new_name, 32, &new_idx) == 0) {
-                    enter_browse_state(new_idx, 0);
-                    fmode_tts_speak_prefix_utf16("Created folder ", new_name);
-                } else {
-                    enter_browse_state(g_browse_cursor, 0);
-                    fmode_tts_speak_ascii("Create folder failed");
-                }
-            }
+            open_new_folder_editor();
         } else if (sel == 1) {
+            /* Rename */
+            open_rename_editor(g_browse_cursor);
+        } else if (sel == 2) {
             /* Switch Drive */
             fs_browser_go_drive_picker();
             enter_browse_state(0, 1);
-        } else if (sel == 2) {
+        } else if (sel == 3) {
             /* Storage Info */
             fs_browser_format_storage_info(g_msg_buf, sizeof(g_msg_buf));
             enter_browse_state(g_browse_cursor, 0);
@@ -798,6 +930,11 @@ void fmode_stage_on_enter(void) {
 
 void fmode_stage_on_exit(void) {
     fw_geal_stop_timer(1);
+    fw_geal_stop_timer(2);
+    if (g_state == FMODE_STATE_TEXT_EDIT) {
+        text_editor_close();
+        g_state = FMODE_STATE_BROWSE;
+    }
     if (fw_geal_stage_get_submode() == 4) {
         fw_popup_close();
         fw_geal_set_submode(1);
@@ -826,10 +963,21 @@ void fmode_stage_on_event(int16_t *ev) {
         return;
     }
 
+    /* Timer 2: debounced Voice Guide speech after held-key repeat in text editor */
+    if (ev[0] == 2 && ev[1] == 2) {
+        if (g_state == FMODE_STATE_TEXT_EDIT) {
+            text_editor_on_timer();
+        } else {
+            fw_geal_stop_timer(2);
+        }
+        return;
+    }
+
     /* Periodic 1 Hz stage timer (ev[0]==2, ev[1]==1): refresh status bar + poll media/SD */
     if (ev[0] == 2 && ev[1] == 1) {
         if (fs_browser_drive_letter() == 'D' && !fs_is_sd_mounted()) {
             fmode_force_stop_media();
+            text_editor_close();
             fs_browser_go_drive_picker();
             enter_browse_state(0, 0);
             fmode_tts_speak_ascii("SD card removed");
@@ -854,6 +1002,7 @@ void fmode_stage_on_event(int16_t *ev) {
     if (ev[0] == DM5_EV_KEY && (ev[1] == DM5_EV_SD_CHANGED_1 || ev[1] == DM5_EV_SD_CHANGED_2)) {
         if (fs_browser_drive_letter() == 'D' && !fs_is_sd_mounted()) {
             fmode_force_stop_media();
+            text_editor_close();
             fs_browser_go_drive_picker();
             enter_browse_state(0, 0);
             fmode_tts_speak_ascii("SD card removed");
@@ -885,6 +1034,7 @@ void fmode_stage_on_event(int16_t *ev) {
     case FMODE_STATE_PLAY_STOPPED:   handle_playback_key(key, ev); break;
     case FMODE_STATE_RECORDING:
     case FMODE_STATE_REC_PAUSED:     handle_recording_key(key, ev); break;
+    case FMODE_STATE_TEXT_EDIT:      text_editor_handle_key(key, ev); break;
     }
 }
 

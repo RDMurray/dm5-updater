@@ -24,6 +24,7 @@ typedef enum {
     FMODE_STATE_PLAY_STOPPED   = 5,
     FMODE_STATE_RECORDING      = 6,
     FMODE_STATE_REC_PAUSED     = 7,
+    FMODE_STATE_TEXT_EDIT      = 8,
 } FolderModeState;
 
 typedef struct {
@@ -71,10 +72,44 @@ int  fs_browser_enter_index(int idx);
 int  fs_browser_go_up(int *out_prev_cursor);
 void fs_browser_go_drive_picker(void);
 int  fs_browser_build_entry_path_w(int idx, uint16_t *out_w, size_t max_chars);
-int  fs_browser_create_new_folder(uint16_t *out_name_w, size_t max_chars, int *out_new_idx);
+int  fs_browser_create_folder(const uint16_t *name_w, int *out_new_idx, char *err_msg, size_t err_sz);
+int  fs_browser_rename_entry(int idx, const uint16_t *new_name_w, int *out_new_idx, char *err_msg, size_t err_sz);
 int  fs_browser_delete_entry(int idx, char *err_msg, size_t err_sz);
 int  fs_browser_find_name(const uint16_t *name_w);
 void fs_browser_format_storage_info(char *out, size_t out_sz);
+
+/* ---- text_editor.c ---- */
+#define TEXT_EDIT_MAX_ROWS 7
+
+typedef enum {
+    TEXT_EDIT_SET_LOWER  = 0, /* a-z */
+    TEXT_EDIT_SET_UPPER  = 1, /* A-Z */
+    TEXT_EDIT_SET_DIGITS = 2, /* 0-9 */
+    TEXT_EDIT_SET_SYM    = 3, /* ' ' _ - . ( ) ! & $ @ # + ' , */
+} TextEditCharset;
+
+typedef struct {
+    /* Return 0 to accept & close editor; non-zero to stay open with err_msg spoken/shown. */
+    int  (*on_commit)(const uint16_t *full_name_w, char *err_msg, size_t err_sz);
+    void (*on_cancel)(void);
+    void (*on_redraw)(void);
+} TextEditCallbacks;
+
+void text_editor_open(const char *title,
+                      const uint16_t *initial_w,
+                      const uint16_t *suffix_w,
+                      size_t max_chars,
+                      TextEditCharset initial_set,
+                      const TextEditCallbacks *cbs);
+void text_editor_close(void);
+int  text_editor_is_active(void);
+void text_editor_handle_key(uint16_t key, int16_t *ev);
+void text_editor_on_timer(void);
+void text_editor_render(uint16_t *hdr_out, size_t hdr_sz,
+                        uint16_t rows_out[TEXT_EDIT_MAX_ROWS][128],
+                        int *row_count_out,
+                        int *highlight_row_out);
+void text_editor_format_state(char *out, size_t out_sz);
 
 /* ---- folder_stage.c ---- */
 FolderModeState fmode_get_state(void);

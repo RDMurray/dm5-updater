@@ -196,6 +196,11 @@ static int fmode_shell_handler(int argc, char **argv) {
         dm5_log_line(g_shell_line);
         return 1;
     }
+    if (dm5_strcmp(argv[1], "editstate") == 0) {
+        text_editor_format_state(g_shell_line, sizeof(g_shell_line));
+        dm5_log_line(g_shell_line);
+        return 1;
+    }
     if (dm5_strcmp(argv[1], "stop") == 0) {
         fmode_force_stop_media();
         dm5_log_line("fmode stop -> 0");

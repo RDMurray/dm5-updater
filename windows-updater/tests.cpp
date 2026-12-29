@@ -36,6 +36,18 @@ static void test_keyboard_navigation() {
                                 WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, nullptr,
                                 nullptr, instance, nullptr);
   check(dialog != nullptr, "Cannot create test window");
+  // The firmware selector is populated from the profiles, each option
+  // bound to its profile: labels cannot drift onto the wrong entry.
+  if (SendMessageW(versionBox, CB_GETCOUNT, 0, 0) != (LRESULT)std::size(FW))
+    throw Error("Firmware selector does not list every profile");
+  for (int i = 0; i < (int)std::size(FW); i++) {
+    if (SendMessageW(versionBox, CB_GETITEMDATA, i, 0) != i)
+      throw Error("Firmware selector option is bound to the wrong profile");
+    wchar_t text[128] = {};
+    SendMessageW(versionBox, CB_GETLBTEXT, i, (LPARAM)text);
+    if (wstring(text) != widen(FW[i].label))
+      throw Error("Firmware selector label does not match its profile");
+  }
   wchar_t status_class[16] = {};
   GetClassNameW(statusBox, status_class, 16);
   const LONG_PTR status_style = GetWindowLongPtrW(statusBox, GWL_STYLE);
@@ -150,6 +162,54 @@ static void test_custom_and_cli() {
   expect_throw(
       [] { parse_cli_args({L"DM5Updater.exe", L"--bogus"}); },
       "unknown CLI option");
+
+  // LS-100 custom images are capped at the LS-100 Partition 1 size, one
+  // byte over is rejected even though it fits the larger DM-5 limit.
+  const Firmware &ls100_custom = custom_firmware_for(29);
+  if (ls100_custom.part1_max != 67043840ULL ||
+      string(ls100_custom.stage_name) != "t4018_firm.bin")
+    throw Error("LS-100 custom profile is wrong");
+  vector<unsigned char> oversized(ls100_custom.part1_max + 1, 0);
+  oversized[3] = 0xEB;
+  oversized[0x1000] = 0x18;
+  oversized[0x1001] = 0xF0;
+  oversized[0x1002] = 0x9F;
+  oversized[0x1003] = 0xE5;
+  expect_throw(
+      [&] { validate_custom_firmware(oversized, ls100_custom.part1_max); },
+      "LS-100 custom image one byte over the limit");
+
+  // Custom images require an explicit target model on the CLI.
+  expect_throw(
+      [] {
+        parse_cli_args({L"DM5Updater.exe", L"--update", L"--version",
+                        L"custom", L"--firmware", L"x.bin",
+                        L"--allow-custom-image"});
+      },
+      "custom without --device");
+  auto c = parse_cli_args({L"DM5Updater.exe", L"--update", L"--version",
+                           L"custom", L"--firmware", L"x.bin",
+                           L"--allow-custom-image", L"--device", L"ls100"});
+  Firmware resolved = resolve_cli_firmware(c);
+  if (!is_custom_firmware(resolved) || resolved.device_id != 29 ||
+      resolved.part1_max != 67043840ULL)
+    throw Error("CLI custom LS-100 profile resolution failed");
+
+  // A stock selector conflicting with --device is refused.
+  auto conflict = parse_cli_args({L"DM5Updater.exe", L"--update", L"--version",
+                                  L"ls100-1.40", L"--device", L"dm5"});
+  expect_throw([&] { resolve_cli_firmware(conflict); },
+               "ls100-1.40 with --device dm5");
+
+  // The LS-100 selector is separate from the expected installed version:
+  // a recorder reporting "Ver 1.400" passes verification for ls100-1.40.
+  Firmware ls100_stock = resolve_cli_firmware(parse_cli_args(
+      {L"DM5Updater.exe", L"--update", L"--version", L"ls100-1.40"}));
+  string reported = parse_firmware_version(
+      vector<unsigned char>{'V', 'e', 'r', ' ', '1', '.', '4', '0', '0'});
+  if (string(ls100_stock.selector) != "ls100-1.40" ||
+      string(ls100_stock.version) != "1.40" || reported != ls100_stock.version)
+    throw Error("LS-100 installed-version verification would fail");
 }
 
 int wmain(int argc, wchar_t **argv) {

@@ -529,7 +529,7 @@ class UpdaterTests(unittest.TestCase):
     def test_custom_image_accepted_with_flag(self):
         mount = self.linux.attach("DM5", pid="0241")
         custom = self._make_custom_image(size=0x10000)
-        result = self.update(custom, "--allow-custom-image")
+        result = self.update(custom, "--allow-custom-image", "--device", "dm5")
         self.assertEqual(result[0], 0, result)
         self.assertIn("WARNING: using custom unverified firmware image", result[2])
         self.assertIn("accepted E4 03 for firmware custom", result[1])
@@ -539,16 +539,16 @@ class UpdaterTests(unittest.TestCase):
         self.linux.attach()
         bad_stage1 = self._make_custom_image(stage1_b3=0x00)
         self.assert_failed_before_start(
-            self.update(bad_stage1, "--allow-custom-image"), "ARM Stage-1 branch"
+            self.update(bad_stage1, "--allow-custom-image", "--device", "dm5"), "ARM Stage-1 branch"
         )
         bad_sdram = self._make_custom_image(sdram_vec=b"\x00\x00\x00\x00")
         self.assert_failed_before_start(
-            self.update(bad_sdram, "--allow-custom-image"), "ARM SDRAM reset vector"
+            self.update(bad_sdram, "--allow-custom-image", "--device", "dm5"), "ARM SDRAM reset vector"
         )
         too_small = self.linux.base / "small.bin"
         too_small.write_bytes(b"\x77\x00\x00\xeb" + b"\x00" * 512)
         self.assert_failed_before_start(
-            self.update(too_small, "--allow-custom-image"), "Partition 1 capacity"
+            self.update(too_small, "--allow-custom-image", "--device", "dm5"), "Partition 1 capacity"
         )
 
 

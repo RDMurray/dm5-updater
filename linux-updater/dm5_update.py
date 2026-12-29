@@ -62,32 +62,44 @@ def validate_custom_firmware(data, device="dm5"):
 
 
 def read_firmware(path, allow_custom=False, device=None):
-    profiles = [device] if device else list(DEVICES)
-    max_read = max(DEVICES[d]["part1_max_bytes"] if allow_custom
-                   else max(size for size, _ in DEVICES[d]["images"])
-                   for d in profiles)
+    # Read enough to recognise any model's stock image, so a conflicting
+    # --device is reported as such instead of falling back to custom.
+    max_read = max(size for profile in DEVICES.values()
+                   for size, _ in profile["images"])
+    if allow_custom:
+        caps = [DEVICES[device]["part1_max_bytes"]] if device else [
+            profile["part1_max_bytes"] for profile in DEVICES.values()]
+        max_read = max(max_read, max(caps))
     try:
         with path.open("rb") as stream:
             data = stream.read(max_read + 1)
     except OSError as exc:
         raise UpdateError(f"reading firmware {path}: {exc}") from exc
     digest = hashlib.sha256(data).hexdigest()
-    for name in profiles:
-        version = DEVICES[name]["images"].get((len(data), digest))
+    for name, profile in DEVICES.items():
+        version = profile["images"].get((len(data), digest))
         if version is not None:
+            if device is not None and device != name:
+                raise UpdateError(
+                    f"firmware is the known {profile['label']} {version} image "
+                    f"but --device {device} was selected; refusing to stage")
             return Firmware(version, digest, data, device=name)
     if not allow_custom:
-        known = ", ".join(f"{DEVICES[d]['label']} "
-                          + "/".join(sorted(DEVICES[d]['images'].values()))
-                          for d in profiles)
+        known = ", ".join(f"{profile['label']} "
+                          + "/".join(sorted(profile['images'].values()))
+                          for profile in DEVICES.values())
         raise UpdateError(f"firmware size or SHA-256 does not match a known image ({known})")
-    # Custom image: device must be explicit if it could fit either cap;
-    # default dm5 preserves historical behaviour.
-    custom_device = device or "dm5"
-    validate_custom_firmware(data, device=custom_device)
+    # Unknown image: the target model must be explicit. The shared header
+    # checks cannot tell a DM-5 image from an LS-100 one, and the two
+    # models have different Partition 1 capacities.
+    if device is None:
+        raise UpdateError(
+            "custom firmware requires an explicit target model: "
+            "pass --device dm5 or --device ls100")
+    validate_custom_firmware(data, device=device)
     print(f"dm5-update: WARNING: using custom unverified firmware image "
           f"({len(data)} bytes, SHA-256 {digest})", file=sys.stderr)
-    return Firmware("custom", digest, data, device=custom_device)
+    return Firmware("custom", digest, data, device=device)
 
 
 def discover(linux, transport, stack, requested, writable):
@@ -195,7 +207,7 @@ def main(argv=None, *, linux=None, transport=None, sleep=time.sleep):
     install = commands.add_parser("update", help="stage and submit a verified firmware image")
     install.add_argument("--firmware", type=Path, required=True, metavar="FILE")
     install.add_argument("--device", choices=sorted(DEVICES), default=None,
-                         help="target device (required to disambiguate custom images; "
+                         help="target device (required for custom images; "
                               "stock images are recognised by SHA-256)")
     install.add_argument("--allow-custom-image", action="store_true",
                          help="allow flashing a custom/dual-boot firmware image (enforces Partition 1 bounds & header checks)")

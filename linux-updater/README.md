@@ -24,12 +24,12 @@ The CLI infers the installer version from the image length and SHA-256.
 | 1.30 | `build/v130/st1/res251.bin` | 14,242,828 | `1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9` |
 | 1.51 | `build/v151/st1/res251.bin` | 14,619,660 | `d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b` |
 
-To flash a custom or dual-boot image (such as `build/t2020_firm_dualboot.bin`), pass `--allow-custom-image`. Stock SHA-256 verification remains enforced by default; `--allow-custom-image` logs a warning and still verifies that the image fits within eMMC Partition 1 (`<= 70,188,032` bytes / `137,086` sectors) and contains a valid ARM Stage-1 branch at offset `0x0` and ARM SDRAM reset vector (`0xE59FF018`) at offset `0x1000`:
+To flash a custom or dual-boot image (such as `build/t2020_firm_dualboot.bin`), pass `--allow-custom-image` with an explicit `--device dm5` or `--device ls100` target model; unknown images without one are refused, as is a recognised stock image whose model conflicts with `--device`. Stock SHA-256 verification remains enforced by default; `--allow-custom-image` logs a warning and still verifies that the image fits within eMMC Partition 1 (`<= 70,188,032` bytes / `137,086` sectors) and contains a valid ARM Stage-1 branch at offset `0x0` and ARM SDRAM reset vector (`0xE59FF018`) at offset `0x1000`:
 
 ```sh
 sudo ./linux-updater/dm5-update update \
   --firmware build/t2020_firm_dualboot.bin \
-  --allow-custom-image \
+  --allow-custom-image --device dm5 \
   --mount "/run/media/$USER/DM-5"
 ```
 

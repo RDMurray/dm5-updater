@@ -112,35 +112,48 @@ static string sha256(const vector<unsigned char> &b) {
   return hex;
 }
 struct Firmware {
-  const char *version;
+  const char *selector; // CLI --version value, e.g. "ls100-1.40"
+  const char *version;  // expected installed version, e.g. "1.40"
+  const char *label;    // GUI selector text
   size_t size;
   const char *digest;
   size_t installer_size;
   const char *installer_digest;
   // Device profile (DM-5 default; LS-100 added 2026-12-29, untested on
-  // Windows -- see docs). device_id is the E0 0B model ID.
+  // Windows -- see docs). device_id is the E0 0B model ID. Custom images
+  // carry an explicit target model: the recorder must match device_id and
+  // the image must fit that model's part1_max before staging.
   int device_id = 21;
   const char *stage_name = "t2020_firm.bin";
   size_t part1_max = 137086ULL * 512ULL;
   bool nested_installer = true;  // LS-100: firmware is BIN/251 directly
 };
 static const Firmware FW[] = {
-    {"1.51", 14619660,
+    {"1.51", "1.51", "DM-5 1.51 (download automatically)", 14619660,
      "d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b",
      59408384,
      "222b4850c5c39f50f2e3c6dc198306b47ec246540efbbbefaf978e5fa8198212"},
-    {"1.30", 14242828,
+    {"1.30", "1.30", "DM-5 1.30 (local file or cache)", 14242828,
      "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9",
      49221632,
      "4104d0e736eab8a80bbe2e3ca867aff9e59de1d7d7b361a7642b182b0cc7cd8c"},
-    {"ls100-1.40", 16438284,
+    {"ls100-1.40", "1.40", "LS-100 1.40 (local file or cache)", 16438284,
      "8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3",
      17559552,
      "4f16993cdf6308341e77c362a35b643ca4a479ab36c3ad5018cb2b2ef1c266a3",
      29, "t4018_firm.bin", 130945ULL * 512ULL, false},
-    {"custom", 0, "", 0, ""}};
+    {"custom", "custom", "Custom image for DM-5 (advanced)", 0, "", 0, "",
+     21, "t2020_firm.bin", 137086ULL * 512ULL, false},
+    {"custom", "custom", "Custom image for LS-100 (advanced)", 0, "", 0, "",
+     29, "t4018_firm.bin", 130945ULL * 512ULL, false}};
 static bool is_custom_firmware(const Firmware &f) {
-  return string(f.version) == "custom";
+  return string(f.selector) == "custom";
+}
+static const Firmware &custom_firmware_for(int device_id) {
+  for (const auto &f : FW)
+    if (is_custom_firmware(f) && f.device_id == device_id)
+      return f;
+  throw Error("No custom-image profile for the target model");
 }
 static void validate_custom_firmware(const vector<unsigned char> &b,
                                      size_t cap = PART1_MAX_BYTES) {
@@ -284,15 +297,15 @@ static wstring cachepath(const Firmware &f) {
   if (!CreateDirectoryW(d.c_str(), nullptr) &&
       GetLastError() != ERROR_ALREADY_EXISTS)
     throw Error(winerr("Cannot create cache"));
-  return d + L"\\firmware-" + widen(f.version) + L".bin";
+  return d + L"\\firmware-" + widen(f.selector) + L".bin";
 }
 static vector<unsigned char> firmware(const Firmware &f,
                                       const wstring &source) {
   if (is_custom_firmware(f)) {
     if (source.empty())
       throw Error("Select a custom firmware .bin image");
-    auto b = readfile(source, PART1_MAX_BYTES);
-    validate_custom_firmware(b);
+    auto b = readfile(source, f.part1_max);
+    validate_custom_firmware(b, f.part1_max);
     return b;
   }
   wstring p = cachepath(f);
@@ -303,8 +316,9 @@ static vector<unsigned char> firmware(const Firmware &f,
         return b;
     } catch (...) {
     }
-    if (string(f.version) != "1.51")
-      throw Error("Select a 1.30 installer or firmware image");
+    if (string(f.selector) != "1.51")
+      throw Error(string("Select a local installer or firmware image for ") +
+                  f.label);
   }
   auto b = extract(source.empty() ? download() : readfile(source), f);
   wstring tmp = p + L".tmp";
@@ -705,7 +719,7 @@ static string update(Volume v, Firmware f, wstring source) {
         "Selected recorder changed or disappeared. Refresh and try again.");
   auto h = diskhandle(v.disk);
   int recorder_id = identify(h);
-  if (!is_custom_firmware(f) && recorder_id != f.device_id)
+  if (recorder_id != f.device_id)
     throw Error("Firmware/recorder device mismatch; refusing to stage");
   wstring disk_instance;
   for (const auto &disk : recorder_disks())
@@ -720,9 +734,7 @@ static string update(Volume v, Firmware f, wstring source) {
   if (pre.data[2] == 3)
     good(h, {0xe2, 2, 0, 0, 0, 0}, 0);
   status(L"Copying and verifying firmware on the recorder...");
-  stage(v, image, is_custom_firmware(f)
-                       ? (recorder_id == 29 ? "t4018_firm.bin" : "t2020_firm.bin")
-                       : f.stage_name);
+  stage(v, image, f.stage_name);
   auto c = readcdb(v);
   auto base = scsi(h, c, v.block);
   if (invalid_field(base)) {
@@ -883,12 +895,14 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     control(L"STATIC", L"Firmware version:", 0, 20, 82, 180, 22, 0);
     versionBox = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 20,
                          106, 300, 120, 103);
-    SendMessageW(versionBox, CB_ADDSTRING, 0,
-                 (LPARAM)L"1.51 (download automatically)");
-    SendMessageW(versionBox, CB_ADDSTRING, 0,
-                 (LPARAM)L"1.30 (local file or cache)");
-    SendMessageW(versionBox, CB_ADDSTRING, 0,
-                 (LPARAM)L"Custom image (advanced)");
+    // Populate from the profiles and bind each option to its profile
+    // index, so adding a profile cannot shift a label onto another entry.
+    for (int i = 0; i < (int)std::size(FW); i++) {
+      wstring label = widen(FW[i].label);
+      LRESULT item = SendMessageW(versionBox, CB_ADDSTRING, 0,
+                                  (LPARAM)label.c_str());
+      SendMessageW(versionBox, CB_SETITEMDATA, (WPARAM)item, (LPARAM)i);
+    }
     SendMessageW(versionBox, CB_SETCURSEL, 0, 0);
     control(L"STATIC", L"Optional local installer or firmware:", 0, 20, 144,
             300, 22, 0);
@@ -941,12 +955,15 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       break;
     case 106: {
       int idx = (int)SendMessageW(deviceBox, CB_GETCURSEL, 0, 0),
-          fw = (int)SendMessageW(versionBox, CB_GETCURSEL, 0, 0);
+          selected = (int)SendMessageW(versionBox, CB_GETCURSEL, 0, 0);
       if (idx < 0 || idx >= (int)devices.size()) {
         MessageBoxW(hwnd, L"Select a connected DM-5 recorder.", L"DM-5 Updater",
                     MB_OK | MB_ICONINFORMATION);
         break;
       }
+      if (selected < 0)
+        break;
+      int fw = (int)SendMessageW(versionBox, CB_GETITEMDATA, selected, 0);
       if (fw < 0 || fw >= (int)std::size(FW))
         break;
       if (is_custom_firmware(FW[fw]) && selectedSource.empty()) {
@@ -957,14 +974,14 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       wstring prompt =
           is_custom_firmware(FW[fw])
-              ? (L"Install CUSTOM unverified firmware image:\n" +
-                 selectedSource +
+              ? (L"Install CUSTOM unverified firmware image (" +
+                 widen(FW[fw].label) + L"):\n" + selectedSource +
                  L"\n\nWARNING: SHA-256 verification is bypassed (only "
                  L"Partition 1 size and ARM boot headers are checked). A "
                  L"broken bootloader can brick the recorder.\n\nKeep the "
                  L"recorder connected and powered throughout the update. "
                  L"Continue?")
-              : (L"Install firmware " + widen(FW[fw].version) +
+              : (L"Install firmware " + widen(FW[fw].label) +
                  L" on the selected recorder? Keep the recorder "
                  L"connected and powered throughout the update.");
       if (MessageBoxW(hwnd, prompt.c_str(), L"Confirm firmware update",
@@ -1034,7 +1051,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 struct CliOptions {
   string command; // "help", "probe", "update"
-  string version; // "", "1.51", "1.30", "custom"
+  string version; // "", "1.51", "1.30", "ls100-1.40", "custom"
+  string device;  // "", "dm5", "ls100" (required for custom images)
   wstring firmware_path;
   wstring drive;
   bool allow_custom = false;
@@ -1085,6 +1103,8 @@ static CliOptions parse_cli_args(const vector<wstring> &args) {
       opt.firmware_path = args[++i];
     } else if (a == L"--version" && i + 1 < args.size()) {
       opt.version = narrow(args[++i]);
+    } else if (a == L"--device" && i + 1 < args.size()) {
+      opt.device = narrow(args[++i]);
     } else if (a == L"--drive" && i + 1 < args.size()) {
       opt.drive = upper(args[++i]);
       if (opt.drive.size() == 1)
@@ -1102,34 +1122,70 @@ static CliOptions parse_cli_args(const vector<wstring> &args) {
         opt.version != "1.30" && opt.version != "ls100-1.40" &&
         opt.version != "custom")
       throw Error("Unsupported --version (expected 1.51, 1.30, ls100-1.40, or custom)");
+    if (!opt.device.empty() && opt.device != "dm5" && opt.device != "ls100")
+      throw Error("Unsupported --device (expected dm5 or ls100)");
     if (opt.version == "custom" && !opt.allow_custom)
       throw Error("Flashing a custom image requires --allow-custom-image");
+    if (opt.version == "custom" && opt.device.empty())
+      throw Error("Flashing a custom image requires an explicit target "
+                  "model: pass --device dm5 or --device ls100");
     if (opt.allow_custom && opt.firmware_path.empty())
       throw Error("--allow-custom-image requires --firmware <path>");
   }
   return opt;
 }
-static const Firmware &resolve_cli_firmware(const CliOptions &opt) {
-  if (opt.version == "1.51")
-    return FW[0];
-  if (opt.version == "1.30")
-    return FW[1];
-  if (opt.version == "ls100-1.40")
-    return FW[2];
-  if (opt.version == "custom")
-    return FW[3];
+static int cli_device_id(const CliOptions &opt) {
+  if (opt.device == "dm5")
+    return 21;
+  if (opt.device == "ls100")
+    return 29;
+  return 0;
+}
+static Firmware resolve_cli_firmware(const CliOptions &opt) {
+  const int target = cli_device_id(opt);
+  if (!opt.version.empty() && opt.version != "custom") {
+    for (const auto &f : FW)
+      if (!is_custom_firmware(f) && opt.version == f.selector) {
+        if (target && target != f.device_id)
+          throw Error("Selected firmware and --device model conflict; "
+                      "refusing to stage");
+        return f;
+      }
+    throw Error("Unsupported --version");
+  }
+  if (opt.version == "custom") {
+    if (!target)
+      throw Error("Flashing a custom image requires an explicit target "
+                  "model: pass --device dm5 or --device ls100");
+    return custom_firmware_for(target);
+  }
   if (!opt.firmware_path.empty()) {
     auto raw = readfile(opt.firmware_path, PART1_MAX_BYTES);
-    for (int i = 0; i < 3; i++) {
-      if (valid(raw, FW[i].size, FW[i].digest) ||
-          valid(raw, FW[i].installer_size, FW[i].installer_digest))
-        return FW[i];
+    for (const auto &f : FW) {
+      if (is_custom_firmware(f))
+        continue;
+      if (valid(raw, f.size, f.digest) ||
+          valid(raw, f.installer_size, f.installer_digest)) {
+        if (target && target != f.device_id)
+          throw Error("Firmware is a known stock image for the other model "
+                      "but --device selects a different model; refusing "
+                      "to stage");
+        return f;
+      }
     }
-    if (opt.allow_custom)
-      return FW[3];
-    throw Error("Firmware size or SHA-256 does not match stock 1.51 or 1.30 "
-                "(pass --allow-custom-image for custom/dual-boot images)");
+    if (opt.allow_custom) {
+      if (!target)
+        throw Error("Custom firmware requires an explicit target model: "
+                    "pass --device dm5 or --device ls100");
+      return custom_firmware_for(target);
+    }
+    throw Error("Firmware size or SHA-256 does not match a known stock "
+                "image (pass --allow-custom-image and --device dm5|ls100 "
+                "for custom/dual-boot images)");
   }
+  if (target && target != FW[0].device_id)
+    throw Error("No default firmware for the selected --device model; "
+                "pass --version ls100-1.40 or a custom image");
   return FW[0];
 }
 static int run_cli(const vector<wstring> &args) {
@@ -1151,8 +1207,11 @@ static int run_cli(const vector<wstring> &args) {
           "Usage:\n"
           "  DM5Updater.exe                       Launch GUI\n"
           "  DM5Updater.exe --probe [--json]      Detect connected Olympus DM-5 recorders\n"
-          "  DM5Updater.exe --update [--version 1.51|1.30|custom] [--firmware FILE]\n"
-          "                          [--allow-custom-image] [--drive X:] [--json]\n";
+          "  DM5Updater.exe --update [--version 1.51|1.30|ls100-1.40|custom]\n"
+          "                          [--firmware FILE] [--allow-custom-image]\n"
+          "                          [--device dm5|ls100] [--drive X:] [--json]\n"
+          "  Custom images require --allow-custom-image and an explicit\n"
+          "  --device target model.\n";
       write_console_line(STD_OUTPUT_HANDLE, usage);
       return 0;
     }
@@ -1195,7 +1254,7 @@ static int run_cli(const vector<wstring> &args) {
       return 0;
     }
     // --update
-    const Firmware &f = resolve_cli_firmware(opt);
+    const Firmware f = resolve_cli_firmware(opt);
     vector<Volume> matching;
     for (const auto &v : unique) {
       if (opt.drive.empty() || upper(v.root) == opt.drive)
@@ -1208,7 +1267,7 @@ static int run_cli(const vector<wstring> &args) {
     string installed = update(matching[0], f, opt.firmware_path);
     if (opt.json) {
       string js = "{\"ok\":true,\"command\":\"update\",\"target\":\"" +
-                  json_escape(f.version) + "\",\"installed_version\":\"" +
+                  json_escape(f.selector) + "\",\"installed_version\":\"" +
                   json_escape(installed) + "\",\"root\":\"" +
                   json_escape(narrow(matching[0].root)) + "\"}";
       write_console_line(STD_OUTPUT_HANDLE, js);

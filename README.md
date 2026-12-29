@@ -4,7 +4,7 @@ The official Olympus DM-5 firmware installer no longer works on recent Windows v
 
 [Download DM5Updater.exe](https://github.com/RDMurray/dm5-updater/releases/latest/download/DM5Updater.exe) · [Latest release](https://github.com/RDMurray/dm5-updater/releases/latest)
 
-Charge the recorder and connect it in USB mass-storage mode. Run `DM5Updater.exe`, approve the administrator prompt, and select the recorder and firmware. The app downloads firmware 1.51 on first use. For 1.30, supply the original Olympus installer or extracted firmware image. For custom or dual-boot images, select **Custom image (advanced)** and confirm the warning prompt. Keep the recorder connected until the update finishes.
+Charge the recorder and connect it in USB mass-storage mode. Run `DM5Updater.exe`, approve the administrator prompt, and select the recorder and firmware. The app downloads firmware 1.51 on first use. For 1.30, supply the original Olympus installer or extracted firmware image. For custom or dual-boot images, select **Custom image for DM-5 (advanced)** or **Custom image for LS-100 (advanced)** — the target model is explicit, and the image must fit that model’s Partition 1 — and confirm the warning prompt. Keep the recorder connected until the update finishes.
 
 The updater handles the firmware stage only.
 
@@ -19,11 +19,12 @@ DM5Updater.exe --probe --json
 # Flash stock 1.51 or 1.30
 DM5Updater.exe --update --version 1.51 --json
 
-# Flash a custom or dual-boot image (opt-in, enforces Partition 1 size & ARM header checks)
-DM5Updater.exe --update --firmware build\t2020_firm_dualboot.bin --allow-custom-image --json
+# Flash a custom or dual-boot image (opt-in; --device names the target model,
+# and that model's Partition 1 size & ARM header checks are enforced)
+DM5Updater.exe --update --firmware build\t2020_firm_dualboot.bin --allow-custom-image --device dm5 --json
 ```
 
-Optional flags: `--drive X:` (select a specific drive when multiple recorders are attached), `--version 1.51|1.30|custom`, `--help`.
+Optional flags: `--drive X:` (select a specific drive when multiple recorders are attached), `--version 1.51|1.30|ls100-1.40|custom`, `--device dm5|ls100` (required for custom images), `--help`.
 
 ## Dual-Boot (Hardware Verified)
 

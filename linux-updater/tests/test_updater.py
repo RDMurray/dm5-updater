@@ -8,6 +8,8 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dm5_linux
 import dm5_scsi
 from dm5_update import main
@@ -147,6 +149,11 @@ class FakeSg(dm5_scsi.SgTransport):
             raise dm5_scsi.UpdateError("before E4 03: SCSI handle is no longer available")
 
 
+@unittest.skipUnless(
+    (Path(__file__).resolve().parents[2] / "build/v151/st1/res251.bin").exists()
+    and (Path(__file__).resolve().parents[2] / "build/v130/st1/res251.bin").exists(),
+    "DM-5 v1.51/v1.30 firmware assets not present "
+    "(extract with emulator/tools/extract_firmware.py)")
 class UpdaterTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

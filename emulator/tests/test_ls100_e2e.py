@@ -150,6 +150,17 @@ class TestLS100Boot(unittest.TestCase):
                 set_date(0x31, 0x05, 0x25)   # -> 2025-05-31, not May 1
                 set_date(0x28, 0x02, 0x25)   # 2025-02-28
                 set_date(0x29, 0x02, 0x24)   # -> 2024-02-29
+                # Invalid raw month must stage without converting
+                # (and without indexing days_in_month out of bounds);
+                # a later valid month restores normal readback.
+                rtc_write(5, 0x00)
+                self.assertEqual(rtc_read(5), 0x00)
+                rtc_write(5, 0x13)
+                self.assertEqual(rtc_read(5), 0x13)
+                rtc_write(5, 0x03)
+                self.assertEqual(
+                    [rtc_read(4), rtc_read(5), rtc_read(6)],
+                    [0x29, 0x03, 0x24])
             finally:
                 emu.close(terminate=True)
 

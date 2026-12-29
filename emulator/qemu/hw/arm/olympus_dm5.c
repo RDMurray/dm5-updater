@@ -2446,7 +2446,11 @@ static bool dm5_r2023_stage_valid(DM5State *s, struct tm *tm)
         31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
     };
     int year = tm->tm_year + 1900;
-    int dim = days_in_month[tm->tm_mon];
+    int dim;
+    if (tm->tm_mon < 0 || tm->tm_mon > 11) {
+        return false; /* raw month 0x00 / >0x12: never index the table */
+    }
+    dim = days_in_month[tm->tm_mon];
     if (tm->tm_mon == 1 &&
         ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
         dim = 29;
@@ -2490,7 +2494,13 @@ static void dm5_r2023_write(DM5State *s, int reg, uint8_t val)
         case 2: tm.tm_hour = dm5_unbcd(v) % 24; break;
         case 3: break; /* day-of-week follows the date */
         case 4: tm.tm_mday = 1 + (dm5_unbcd(v) - 1) % 31; break;
-        case 5: tm.tm_mon = (dm5_unbcd(v & 0x1F) - 1) % 12; break;
+        case 5: {
+            int month = dm5_unbcd(v & 0x1F);
+            /* Reject invalid BCD months outright: (0 - 1) % 12 is -1
+             * in C, and 13 would silently wrap to January. */
+            tm.tm_mon = (month >= 1 && month <= 12) ? month - 1 : -1;
+            break;
+        }
         default: tm.tm_year = 100 + dm5_unbcd(v); break; /* 20xx */
         }
     }

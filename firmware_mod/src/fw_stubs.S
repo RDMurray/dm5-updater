@@ -115,6 +115,28 @@ FW_THUMB_FN fw_pic_on_exit,           0x301ac644
 FW_THUMB_FN fw_pic_on_event,          0x301acc12
 FW_THUMB_FN fw_pic_on_stage_msg,      0x301acc4a
 
+/* ---- Stock PrefDateTime.c (Clock Setting Screen, Stage 0x73) ---- */
+FW_THUMB_FN fw_pref_datetime_on_event,0x301a38c0
+FW_THUMB_FN fw_pref_dt_inc,           0x301a303a
+FW_THUMB_FN fw_pref_dt_dec,           0x301a30ca
+FW_THUMB_FN fw_pref_dt_prev_field,    0x301a2b3e
+FW_THUMB_FN fw_pref_dt_next_field,    0x301a2aee
+FW_THUMB_FN fw_pref_dt_reset_blink,   0x301a3320
+FW_THUMB_FN fw_pref_dt_draw_digits,   0x301a2eee
+FW_THUMB_FN fw_pref_dt_move_arrows,   0x301a2f9e
+FW_THUMB_FN fw_pref_dt_update_f2,     0x301a2a38
+FW_THUMB_FN fw_pref_dt_layout_date,   0x301a27d8
+FW_THUMB_FN fw_pref_dt_layout_ampm,   0x301a29f4
+FW_THUMB_FN fw_pref_dt_matches_init,  0x301a315a
+FW_THUMB_FN fw_geal_repeat_get,       0x30208906
+FW_THUMB_FN fw_geal_repeat_inc,       0x3020890c
+FW_THUMB_FN fw_get_date_format,       0x30157f16
+FW_THUMB_FN fw_set_date_format,       0x30157f1e
+FW_THUMB_FN fw_get_time_format,       0x30157f44
+FW_THUMB_FN fw_set_time_format,       0x30157f4c
+FW_THUMB_FN fw_status_bar_refresh_time,0x30208d18
+FW_THUMB_FN fw_get_tts_lang,          0x3015a414
+
 /* ---- FAT & Storage (Thread-Safe UTF-16LE) ---- */
 FW_THUMB_FN firmware_fopen,           0x30147406
 FW_THUMB_FN firmware_wfopen,          0x30147458

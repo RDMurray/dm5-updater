@@ -195,6 +195,27 @@ extern void  fw_pic_on_exit(void);
 extern void  fw_pic_on_event(int16_t *ev);
 extern int   fw_pic_on_stage_msg(int msg, int a1, int a2, int a3);
 
+extern void  fw_pref_datetime_on_event(int16_t *ev);
+extern void  fw_pref_dt_inc(void);
+extern void  fw_pref_dt_dec(void);
+extern int   fw_pref_dt_prev_field(int field);
+extern int   fw_pref_dt_next_field(int field);
+extern void  fw_pref_dt_reset_blink(void);
+extern void  fw_pref_dt_draw_digits(void);
+extern void  fw_pref_dt_move_arrows(void);
+extern void  fw_pref_dt_update_f2(void);
+extern void  fw_pref_dt_layout_date(void);
+extern void  fw_pref_dt_layout_ampm(void);
+extern int   fw_pref_dt_matches_init(void);
+extern int   fw_geal_repeat_get(void);
+extern int   fw_geal_repeat_inc(void);
+extern int   fw_get_date_format(void);
+extern void  fw_set_date_format(int fmt);
+extern int   fw_get_time_format(void);
+extern void  fw_set_time_format(int fmt);
+extern void  fw_status_bar_refresh_time(void);
+extern uint32_t fw_get_tts_lang(void);
+
 extern void *firmware_fopen(const char *path, const char *mode);
 extern void *firmware_wfopen(const uint16_t *path, const uint16_t *mode);
 extern int   firmware_fclose(void *fp);

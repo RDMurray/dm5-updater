@@ -49,9 +49,10 @@ void fmode_tts_speak_prefix_utf16(const char *prefix_ascii, const uint16_t *name
 void fmode_tts_mark_enqueue(void);
 void fmode_tts_format_stats(char *out, size_t out_sz);
 
-/* ---- home_hook.c ---- */
+/* ---- home_hook.c & clock_hook.c ---- */
 int  home_folder_idx(void);
 void home_launch_folder_mode(void);
+void fmode_clock_format_state(char *out, size_t out_sz);
 
 /* ---- fs_browser.c ---- */
 int  fs_is_sd_mounted(void);

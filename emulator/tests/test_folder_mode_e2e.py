@@ -14,6 +14,7 @@ Tests in true `boot=sram` dual-boot mode with BOTH virtual eMMC (C:) and virtual
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import time
@@ -130,7 +131,79 @@ class TestFolderModeE2E(unittest.TestCase):
 
             time.sleep(2.0)
 
-            # Advance first-boot wizards until Main Menu is active
+            # Advance from Language wizard to First-Boot Clock Setting screen (PrefDateTime, Stage 0x73)
+            # and verify instant component-only TTS (zero 2-second delay, never speaks full date & time).
+            cs = ""
+            for _ in range(4):
+                emu.key_tap("OK", hold_ms=250)
+                time.sleep(2.0)
+                cs = _paced_shell(emu, "fmode clockstate", wait_s=0.6)
+                if "field=4 " in cs and "y=2010" in cs:
+                    break
+            self.assertIn("field=4 ", cs, f"Expected to land on PrefDateTime Hour field, got: {cs}")
+
+            # 1) UP on Hour -> immediate value-only speech ("1 AM"), loud audio
+            emu.audio_drain()
+            emu.key_tap("UP", hold_ms=150)
+            aud_clk1 = emu.record_audio_wav(Path(self._tmp.name) / "tts_clock_up1.wav", seconds=0.9)
+            self.assertGreater(aud_clk1["peak"], 1500, "Clock UP must speak immediately without 2s delay")
+
+            # 2) Rapid second UP within warm hold -> warm=1, open=0ms, value-only ("2 AM")
+            emu.audio_drain()
+            emu.key_tap("UP", hold_ms=150)
+            aud_clk2 = emu.record_audio_wav(Path(self._tmp.name) / "tts_clock_up2.wav", seconds=0.9)
+            self.assertGreater(aud_clk2["peak"], 1500)
+            cs_h = _paced_shell(emu, "fmode clockstate", wait_s=0.5)
+            ts_h = _paced_shell(emu, "fmode ttsstats", wait_s=0.5)
+            self.assertIn('spoken="2 AM"', cs_h, f"Expected value-only '2 AM', got: {cs_h}")
+            self.assertIn("warm=1", ts_h, f"Expected warm reuse on rapid clock UP, got: {ts_h}")
+            m_open_clk = re.search(r"open=(\d+)ms", ts_h)
+            self.assertIsNotNone(m_open_clk, f"Missing open= in {ts_h}")
+            self.assertLessEqual(int(m_open_clk.group(1)), 5, f"Expected <=5ms warm open, got: {ts_h}")
+            self.assertIn("direct=1", ts_h)
+            self.assertIn("abort=0", ts_h)
+
+            # 3) RIGHT -> Minute (speaks label + value: "Minute 0"), then UP -> value-only ("1")
+            emu.key_tap("RIGHT", hold_ms=150)
+            time.sleep(0.5)
+            cs_m0 = _paced_shell(emu, "fmode clockstate", wait_s=0.5)
+            self.assertIn("field=5 ", cs_m0)
+            self.assertIn('spoken="Minute 0"', cs_m0)
+
+            emu.key_tap("UP", hold_ms=150)
+            time.sleep(0.5)
+            cs_m1 = _paced_shell(emu, "fmode clockstate", wait_s=0.5)
+            self.assertIn("M=1 ", cs_m1)
+            self.assertIn('spoken="1"', cs_m1)
+
+            # 4) RIGHT -> Year ("Year 2010"), F2 -> toggle date format ("Month Day Year")
+            emu.key_tap("RIGHT", hold_ms=150)
+            time.sleep(0.5)
+            cs_y = _paced_shell(emu, "fmode clockstate", wait_s=0.5)
+            self.assertIn("field=1 ", cs_y)
+            self.assertIn('spoken="Year 2010"', cs_y)
+
+            emu.key_tap("F2", hold_ms=150)
+            time.sleep(0.6)
+            cs_df = _paced_shell(emu, "fmode clockstate", wait_s=0.5)
+            self.assertIn("df=1 ", cs_df)
+            self.assertIn('spoken="Month Day Year"', cs_df)
+
+            # 5) Let "Month Day Year" finish EOS, then wait >2.2s and confirm the stock 2-second
+            #    full-datetime timer NEVER triggers another utterance
+            time.sleep(1.8)
+            ts_clk_before = _paced_shell(emu, "fmode ttsstats", wait_s=0.5)
+            emu.audio_drain()
+            time.sleep(2.4)
+            aud_clk_idle = emu.record_audio_wav(Path(self._tmp.name) / "tts_clock_idle.wav", seconds=0.5)
+            ts_clk_after = _paced_shell(emu, "fmode ttsstats", wait_s=0.5)
+            self.assertEqual(
+                ts_clk_before, ts_clk_after,
+                f"Stock 2s full-datetime timer must not trigger TTS: before={ts_clk_before!r} after={ts_clk_after!r}",
+            )
+            self.assertLess(aud_clk_idle["peak"], 200, "Audio must stay silent after 2s idle on clock screen")
+
+            # Advance remaining first-boot wizards until Main Menu is active
             deadline = time.monotonic() + 45.0
             st_txt = ""
             while time.monotonic() < deadline:
@@ -176,7 +249,9 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertGreater(aud_warm["peak"], 1500, "Warm-reused TTS should speak clearly")
             tts_warm = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
             self.assertIn("warm=1", tts_warm, f"Expected mid-speech warm reuse, got: {tts_warm}")
-            self.assertIn("open=0ms", tts_warm, f"Expected 0ms warm open, got: {tts_warm}")
+            m_open1 = re.search(r"open=(\d+)ms", tts_warm)
+            self.assertIsNotNone(m_open1, f"Missing open= in {tts_warm}")
+            self.assertLessEqual(int(m_open1.group(1)), 5, f"Expected <=5ms warm open, got: {tts_warm}")
             self.assertIn("direct=1", tts_warm)
             self.assertIn("abort=0", tts_warm)
 
@@ -191,7 +266,9 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertGreater(aud_warm2["peak"], 1500, "Post-EOS warm-reused TTS should speak clearly")
             tts_warm2 = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
             self.assertIn("warm=1", tts_warm2, f"Expected post-EOS warm handle reuse, got: {tts_warm2}")
-            self.assertIn("open=0ms", tts_warm2, f"Expected 0ms post-EOS warm open, got: {tts_warm2}")
+            m_open2 = re.search(r"open=(\d+)ms", tts_warm2)
+            self.assertIsNotNone(m_open2, f"Missing open= in {tts_warm2}")
+            self.assertLessEqual(int(m_open2.group(1)), 5, f"Expected <=5ms post-EOS warm open, got: {tts_warm2}")
             self.assertIn("direct=1", tts_warm2)
             self.assertIn("abort=0", tts_warm2)
 

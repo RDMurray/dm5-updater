@@ -196,6 +196,7 @@ def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[st
         "hook_pic_on_exit",
         "hook_pic_on_event",
         "hook_pic_on_stage_msg",
+        "hook_pref_datetime_on_event",
         "hook_audenc_fopen",
         "hook_tts_prepare",
         "hook_tts_vocalizer_cb",
@@ -323,6 +324,22 @@ def build_mod_firmware(
             syms["hook_pic_on_stage_msg"],
         ),
         "Stage 0x0E GealStageCallbacks @ 0x30c9cef8",
+    )
+
+    # 4b. Patch Stage 0x73 PrefDateTime.c on_event callback (instant component-only TTS)
+    apply_patch_checked(
+        sdram,
+        0x30c96940,
+        struct.pack("<7I", 0x301a3351, 0x301a3405, 0x301a38c1, 0, 0, 0, 0x301a38f9),
+        struct.pack(
+            "<7I",
+            0x301a3351,
+            0x301a3405,
+            syms["hook_pref_datetime_on_event"],
+            0, 0, 0,
+            0x301a38f9,
+        ),
+        "Stage 0x73 PrefDateTime GealStageCallbacks @ 0x30c96940",
     )
 
     # 5. Hook FUN_3016f742 (AudEnc output fopen) -> hook_audenc_fopen (Unicode folder lossless recording)

@@ -247,6 +247,8 @@ extern int   AudCtrlGetPosition(void *handle, uint64_t *out_ms);
 extern int   AudCtrlRelNotifyMsg(void *handle, void *msg);
 extern int   AudCtrlSetVolume(void *handle, uint32_t vol);
 extern int   AudCtrlSetSpeed(void *handle, int speed_pct);
+/* Nuance vmobile_ttsSetParamList wrapper (ARM, FUN_30332670): entries 0x82 B, type@+0, u16 value@+2 */
+extern int   vmobile_set_param_list(uint32_t h0, uint32_t h1, const void *list, uint32_t count);
 extern int   AudCtrlCloseHandle(void *handle);
 extern int   fw_play_opt_get1(void);
 extern int   fw_play_opt_get2(void);

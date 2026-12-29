@@ -44,6 +44,7 @@ FW_ARM_FN   tk_del_mbx,               0x30142068
 FW_ARM_FN   tk_ref_mbx,               0x30325e54
 FW_ARM_FN   tk_ref_tsk,               0x30325e84
 FW_ARM_FN   tk_get_otm,               0x3014d574
+FW_ARM_FN   vmobile_set_param_list,   0x30332670
 FW_THUMB_FN fw_shell_add_node,        0x3012f8ac
 FW_THUMB_FN fw_shell_del_node,        0x3012f8b8
 FW_THUMB_FN update_log_printf,        0x3012f8c4

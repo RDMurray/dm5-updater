@@ -337,6 +337,28 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertIn("root_memo.wav", ui_d)
             self.assertNotIn("SYSTEM", ui_d)
 
+            # Native Vocalizer rate control: 200 % must program rate=200 (rrc=0), stay on direct
+            # AUDDEV (no AUDSOD), and synthesize markedly faster than 100 %.
+            def _speak_stats(pct: int) -> str:
+                _paced_shell(emu, f"fmode ttsspeed {pct}", wait_s=0.3)
+                emu.audio_drain()
+                _paced_shell(emu, "fmode speak The quick brown fox jumps over the lazy dog", wait_s=0.3)
+                time.sleep(6.0)
+                return _paced_shell(emu, "fmode ttsstats", wait_s=0.5)
+            try:
+                ts_r100 = _speak_stats(100)
+                ts_r200 = _speak_stats(200)
+                ts_r600 = _speak_stats(600)
+            finally:
+                _paced_shell(emu, "fmode ttsspeed 0", wait_s=0.3)
+            self.assertIn("rate=100 rrc=0", ts_r100)
+            self.assertIn("rate=200 rrc=0", ts_r200)
+            self.assertIn("direct=1", ts_r200, f"200% must use native rate, not AUDSOD: {ts_r200}")
+            self.assertIn("rate=400 rrc=0", ts_r600)  # 600% = native 400 + AUDSOD 150% residual
+            eos100 = int(re.search(r"eos=(\d+)ms", ts_r100).group(1))
+            eos200 = int(re.search(r"eos=(\d+)ms", ts_r200).group(1))
+            self.assertLess(eos200 * 1.5, eos100, f"200% should be much shorter: {ts_r100} vs {ts_r200}")
+
             # Navigate 3 levels deep into D:/Notes/Meeting_2026/Subfolder
             # Notes is at index 4 (AUDIOBOOK=0, DAISY=1, IMAGE=2, Music=3, Notes=4)
             for _ in range(4):

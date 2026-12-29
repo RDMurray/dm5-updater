@@ -63,6 +63,17 @@ typedef struct {
 
 _Static_assert(sizeof(AudCtrlStreamOpts) == 0x20, "AudCtrlStreamOpts size mismatch");
 
+/* Nuance Vocalizer native speech-rate control (vmobile_ttsSetParamList wrapper FUN_30332670).
+ * Param list entry stride 0x82: byte type @+0 (3 = "rate"), uint16 value @+2 (decimal %, 100 = normal).
+ * Speech handle pair {h0,h1} lives at tts_ctx - 0x3C (sp+0x48 vs ctx sp+0x84 in TTSCNT main frame).
+ * Voice Guide speeds 50..600 %: Vocalizer handles 50..400 natively, any remainder (>400) goes to AUDSOD.
+ */
+#define TTS_VOC_RATE_MIN          50u
+#define TTS_VOC_RATE_MAX          400u
+#define TTS_VOC_HSPEECH_OFFSET    0x3Cu
+#define TTS_PARAM_ENTRY_BYTES     0x82u
+#define TTS_PARAM_TYPE_RATE       3u
+
 /* T-Kernel ref structs (matching FUN_3015b69a & FUN_3015a34e layouts) */
 typedef struct {
     void *exinf;
@@ -114,6 +125,11 @@ static uint32_t g_trim_skipped_samples = 0;
 static uint32_t g_fade_out_idx = TTS_TRIM_FADE_OUT_FRAMES;
 
 /* Per-utterance timing telemetry (ms via tk_get_otm) */
+static uint8_t  g_rate_param[TTS_PARAM_ENTRY_BYTES + 2] __attribute__((aligned(4)));
+static uint32_t g_voc_rate_applied = 100u;   /* rate currently programmed in Vocalizer */
+static int      g_voc_rate_rc = 0;
+static int      g_voc_rate_calls = 0;
+static uint32_t g_speed_override = 0;        /* test hook: fmode ttsspeed <pct> (0 = off) */
 static uint32_t g_t_enq = 0;
 static uint32_t g_t_prep = 0;
 static uint32_t g_t_open_done = 0;
@@ -132,6 +148,10 @@ static uint32_t now_ms(void) {
     return t[1];
 }
 
+void fmode_tts_set_speed_override(uint32_t pct) {
+    g_speed_override = pct;
+}
+
 void fmode_tts_mark_enqueue(void) {
     g_t_enq = now_ms();
 }
@@ -144,11 +164,12 @@ void fmode_tts_format_stats(char *out, size_t out_sz) {
     uint32_t d_eos    = g_t_eos - g_t_open_done;
     update_snprintf(
         out, out_sz,
-        "ttsstats: broker=%ums open=%ums first_chunk=%ums voc_done=%ums eos=%ums chunks=%u trim=%ums warm=%d direct=%d abort=%d sr=%u",
+        "ttsstats: broker=%ums open=%ums first_chunk=%ums voc_done=%ums eos=%ums chunks=%u trim=%ums warm=%d direct=%d abort=%d sr=%u rate=%u rrc=%d rcalls=%d",
         (unsigned)d_broker, (unsigned)d_open, (unsigned)d_first,
         (unsigned)d_voc, (unsigned)d_eos, (unsigned)g_last_chunks,
         (unsigned)g_last_trim_ms, g_last_warm_hit, g_last_direct,
-        g_last_aborted, (unsigned)g_out_sr);
+        g_last_aborted, (unsigned)g_out_sr,
+        (unsigned)g_voc_rate_applied, g_voc_rate_rc, g_voc_rate_calls);
 }
 
 /* Upstream completion callback object registered on AUDSOD / AUDDEV (vtable +0x28).
@@ -296,6 +317,7 @@ typedef struct {
     int               play_vol;
     int               dac_zero;
     uint32_t          out_sr;
+    uint32_t          voc_rate;   /* native Vocalizer rate % (50..400) */
 } TtsTargetCfg;
 
 static void tts_resolve_target_cfg(const uint8_t *tts_ctx, TtsTargetCfg *cfg) {
@@ -313,7 +335,16 @@ static void tts_resolve_target_cfg(const uint8_t *tts_ctx, TtsTargetCfg *cfg) {
     } else {
         int vol_lvl = fw_tts_get_vol_level();
         cfg->opts.volume = (uint16_t)fw_tts_vol_from_level((uint32_t)vol_lvl);
-        cfg->opts.speed = (uint16_t)fw_tts_get_speed();
+        uint32_t spd = g_speed_override ? g_speed_override : (uint32_t)fw_tts_get_speed();
+        if (spd < TTS_VOC_RATE_MIN || spd > 600u) {
+            spd = 100u;
+        }
+        cfg->voc_rate = (spd > TTS_VOC_RATE_MAX) ? TTS_VOC_RATE_MAX : spd;
+        /* Residual post-speed (only > 400 %) handled by AUDSOD; normally exactly 100 */
+        cfg->opts.speed = (uint16_t)((spd * 100u + cfg->voc_rate / 2u) / cfg->voc_rate);
+    }
+    if (cfg->voc_rate == 0u) {
+        cfg->voc_rate = 100u; /* TextReader keeps Vocalizer at normal rate; AUDSOD does speed */
     }
 
     /* Bypass AUDSOD (saves 35 ms block buffer + DSP IPC) whenever speed == 100% (Normal) */
@@ -423,6 +454,26 @@ static int tts_open_audctrl(uint8_t *tts_ctx, const TtsTargetCfg *cfg) {
     return 0;
 }
 
+/* Programs Vocalizer's native "rate" parameter when it differs from the current setting. */
+static void tts_apply_voc_rate(uint8_t *tts_ctx, uint32_t rate) {
+    if (rate == g_voc_rate_applied) {
+        return;
+    }
+    uint32_t *hs = (uint32_t *)(tts_ctx - TTS_VOC_HSPEECH_OFFSET);
+    if (hs[0] == 0u && hs[1] == 0u) {
+        return;
+    }
+    dm5_memset(g_rate_param, 0, sizeof(g_rate_param));
+    g_rate_param[0] = (uint8_t)TTS_PARAM_TYPE_RATE;
+    *(uint16_t *)(g_rate_param + 2) = (uint16_t)rate;
+    int rc = vmobile_set_param_list(hs[0], hs[1], g_rate_param, 1u);
+    g_voc_rate_rc = rc;
+    g_voc_rate_calls++;
+    if (rc == 0) {
+        g_voc_rate_applied = rate;
+    }
+}
+
 /* ---- Hook 2: Replaces FUN_3015b870(tts_ctx) (prepare before Vocalizer speak) ---- */
 __attribute__((used))
 int hook_tts_prepare(uint8_t *tts_ctx) {
@@ -430,6 +481,7 @@ int hook_tts_prepare(uint8_t *tts_ctx) {
 
     TtsTargetCfg cfg;
     tts_resolve_target_cfg(tts_ctx, &cfg);
+    tts_apply_voc_rate(tts_ctx, cfg.voc_rate);
 
     g_phase_q16 = 0;
     g_prev_sample = 0;

@@ -181,6 +181,16 @@ static int fmode_shell_handler(int argc, char **argv) {
         dm5_log_line(g_shell_line);
         return 1;
     }
+    if (dm5_strcmp(argv[1], "ttsspeed") == 0 && argc >= 3) {
+        uint32_t v = 0;
+        for (const char *p = argv[2]; *p >= '0' && *p <= '9'; p++) {
+            v = v * 10u + (uint32_t)(*p - '0');
+        }
+        fmode_tts_set_speed_override(v);
+        update_snprintf(g_shell_line, sizeof(g_shell_line), "ttsspeed override=%u", (unsigned)v);
+        dm5_log_line(g_shell_line);
+        return 1;
+    }
     if (dm5_strcmp(argv[1], "clockstate") == 0) {
         fmode_clock_format_state(g_shell_line, sizeof(g_shell_line));
         dm5_log_line(g_shell_line);

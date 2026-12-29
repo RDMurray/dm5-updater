@@ -26,6 +26,19 @@ DEFAULT_OUT_DIR = REPO_ROOT / "build" / "v151"
 DEFAULT_FW_V151 = DEFAULT_OUT_DIR / "st1" / "res251.bin"
 DEFAULT_ST2_DIR = DEFAULT_OUT_DIR / "st2"
 
+# LS-100 v1.40: single-stage updater, firmware is BIN/251 directly
+# (t4018_firm.bin), no st1/st2 nesting. Verified REPORT-LS100-A.
+LS100_FIRMWARE: Dict[str, dict] = {
+    "1.40": {
+        "fw_size": 16438284,
+        "fw_sha256": "8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3",
+        "installer_size": 17559552,
+        "installer_sha256": "4f16993cdf6308341e77c362a35b643ca4a479ab36c3ad5018cb2b2ef1c266a3",
+        "fw_id": 251,
+        "fw_name": "t4018_firm.bin",
+    },
+}
+
 KNOWN_FIRMWARE: Dict[str, dict] = {
     "1.51": {
         "fw_size": 14619660,
@@ -276,29 +289,71 @@ def extract_installer(
     }
 
 
+def extract_ls100_installer(
+    source_path: Path,
+    out_dir: Path,
+    verify: bool = True,
+) -> dict:
+    """Extract LS-100 `t4018_firm.bin` (BIN/251) from LS100_FWUPDATE_V140.exe."""
+    raw = source_path.read_bytes()
+    meta = LS100_FIRMWARE["1.40"]
+    if len(raw) == meta["fw_size"] and _sha256(raw) == meta["fw_sha256"]:
+        fw_bytes = raw
+    else:
+        if verify and not (len(raw) == meta["installer_size"]
+                           and _sha256(raw) == meta["installer_sha256"]):
+            raise ValueError(
+                f"Installer {source_path} does not match known LS-100 v1.40 "
+                f"SHA-256 (size={len(raw)}, sha256={_sha256(raw)}). "
+                f"Pass --no-verify to override.")
+        fw_bytes = PeResourceReader(raw).get_bin(meta["fw_id"])
+    if verify and _sha256(fw_bytes) != meta["fw_sha256"]:
+        raise ValueError(
+            f"Extracted t4018_firm.bin failed SHA-256 verification "
+            f"(size={len(fw_bytes)}, sha256={_sha256(fw_bytes)})")
+    st1_dir = out_dir / "st1"
+    st1_dir.mkdir(parents=True, exist_ok=True)
+    fw_out = st1_dir / meta["fw_name"]
+    fw_out.write_bytes(fw_bytes)
+    return {
+        "source": str(source_path), "version": "1.40",
+        "fw_path": str(fw_out), "fw_bytes": len(fw_bytes),
+        "fw_sha256": _sha256(fw_bytes), "st2_dir": None, "st2_resources": 0,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Extract Olympus DM-5 firmware (res251.bin) and st2 assets from the official Windows updater EXE"
+        description="Extract Olympus DM-5 / LS-100 firmware from the official Windows updater EXE"
     )
     ap.add_argument(
         "installer",
         type=Path,
-        help="Path to DM4_5_FWUPDATE_V151.exe, DM3_5_FWUPDATE_V130.exe, or extracted res148.bin",
+        help="Path to DM4_5_FWUPDATE_V151.exe, DM3_5_FWUPDATE_V130.exe, "
+             "LS100_FWUPDATE_V140.exe, or extracted res148.bin",
     )
-    ap.add_argument("-o", "--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument("--device", default="dm5", choices=("dm5", "ls100"),
+                    help="Target device (default: dm5)")
+    ap.add_argument("-o", "--out-dir", type=Path, default=None)
     ap.add_argument("--st1-only", action="store_true", help="Extract only st1/res251.bin (skip st2 assets)")
     ap.add_argument("--no-verify", action="store_true", help="Skip SHA-256 verification against known stock hashes")
     args = ap.parse_args(argv)
 
-    info = extract_installer(
-        source_path=args.installer,
-        out_dir=args.out_dir,
-        with_st2=not args.st1_only,
-        verify=not args.no_verify,
-    )
+    out_dir = args.out_dir or (
+        REPO_ROOT / "build" / "ls100" if args.device == "ls100" else DEFAULT_OUT_DIR)
+    if args.device == "ls100":
+        info = extract_ls100_installer(args.installer, out_dir,
+                                       verify=not args.no_verify)
+    else:
+        info = extract_installer(
+            source_path=args.installer,
+            out_dir=out_dir,
+            with_st2=not args.st1_only,
+            verify=not args.no_verify,
+        )
     ver_lbl = info["version"] or "unknown"
     print(
-        f"Extracted DM-5 v{ver_lbl}: {info['fw_path']} "
+        f"Extracted {args.device} v{ver_lbl}: {info['fw_path']} "
         f"({info['fw_bytes']} B, sha256={info['fw_sha256'][:16]}...)"
     )
     if info["st2_dir"]:

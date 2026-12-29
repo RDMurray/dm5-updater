@@ -81,6 +81,48 @@ KEY_MATRIX: Dict[str, Tuple[int, int]] = {
 }
 
 
+# --- Device profiles -------------------------------------------------------
+# DM5 values are the historical module constants above (unchanged defaults).
+# LS-100 values verified in REPORT-LS100-A/B: 600-byte zero tail 0xDA8..0xFFF,
+# hook cmp r12,#0 at 0xD60, eMMC read fn 0xA0000C18, entry 0x300000CC,
+# p0 cap 130,945 sectors, slot-2 header LBA 32,769 (same 16 MiB offset).
+# LS-100 key names are not in firmware; matrix positions are named by pin
+# pair, with "F1" kept as the inferred DM5-analog trigger (row 85/col 7,
+# unconfirmed on hardware).
+LS100_KEY_MATRIX: Dict[str, Tuple[int, int]] = {
+    "F1": (85, 7),
+    **{f"R{r}C{c}": (r, c) for r in (86, 108, 109, 85, 111) for c in (7, 3, 2, 8)},
+}
+DEVICES: Dict[str, dict] = {
+    "dm5": dict(
+        part1_max_bytes=PART1_MAX_BYTES, magic=DM5B_MAGIC,
+        hook_addr=HOOK_ADDR, hook_resume_addr=HOOK_RESUME_ADDR,
+        hook_exit_addr=HOOK_EXIT_ADDR, emmc_read_fn=EMMC_READ_FN,
+        stub_patch_addr=STUB_PATCH_ADDR, stub_end_addr=STUB_END_ADDR,
+        key_matrix=KEY_MATRIX, cols=(7, 3, 2),
+        default_entry_addr=DEFAULT_ENTRY_ADDR,
+        stock_size=V151_SIZE, stock_sha256=V151_SHA256,
+        stock_label="DM-5 v1.51", clone_patch=True,
+    ),
+    "ls100": dict(
+        part1_max_bytes=130945 * SECTOR_SIZE, magic=0x4231534C,  # "LS1B"
+        hook_addr=0xA0000D60, hook_resume_addr=0xA0000D64,
+        hook_exit_addr=0xA0000D84, emmc_read_fn=0xA0000C18,
+        stub_patch_addr=0xA0000DA8, stub_end_addr=0xA0001000,
+        key_matrix=LS100_KEY_MATRIX, cols=(7, 3, 2, 8),
+        default_entry_addr=0x300000CC,
+        stock_size=16438284,
+        stock_sha256="8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3",
+        stock_label="LS-100 v1.40", clone_patch=False,
+    ),
+}
+
+def _device(name: str) -> dict:
+    try:
+        return DEVICES[name.lower()]
+    except KeyError:
+        raise ValueError(f"Unknown device {name!r}; valid: {sorted(DEVICES)}")
+
 def _gio_pin_regs(pin: int) -> Dict[str, int]:
     """Return CHG PINSEL/PULL and GIO E1/E0/OL-or-OH offsets & masks for an EM1-D512 GIO pin."""
     if not (0 <= pin < 128):
@@ -266,6 +308,7 @@ def build_stage1_dualboot_stub(
     slot2_hdr_lba: int = SLOT2_HDR_LBA,
     delay_iters: int = 0x1000,
     default_slot: int = 1,
+    device: str = "dm5",
 ) -> bytes:
     """Assemble the Stage-1 dual-boot selector routine placed at 0xA0000DAC.
 
@@ -275,16 +318,33 @@ def build_stage1_dualboot_stub(
     """
     if default_slot not in (1, 2):
         raise ValueError(f"Unsupported default_slot={default_slot}; expected 1 or 2")
+    dev = _device(device)
+    key_matrix = dev["key_matrix"]
     key_name = trigger_key.upper()
-    if key_name not in KEY_MATRIX:
-        raise ValueError(f"Unsupported trigger key '{trigger_key}'. Valid: {sorted(KEY_MATRIX)}")
-    row_pin, col_pin = KEY_MATRIX[key_name]
+    if key_name not in key_matrix:
+        raise ValueError(f"Unsupported trigger key '{trigger_key}'. Valid: {sorted(key_matrix)}")
+    row_pin, col_pin = key_matrix[key_name]
     row = _gio_pin_regs(row_pin)
     col_bit = 1 << col_pin
-    all_cols_mask = (1 << 7) | (1 << 3) | (1 << 2)  # 0x8C (GIO 7, 3, 2)
-    expected_low_cols = all_cols_mask ^ col_bit      # Trigger col LOW, other two cols HIGH
+    cols = dev["cols"]
+    all_cols_mask = 0
+    for c in cols:
+        all_cols_mask |= 1 << c
+    expected_low_cols = all_cols_mask ^ col_bit      # Trigger col LOW, other cols HIGH
+    # PINSEL_G000/PULL0 masks for the column pins (all in GIO bank 0, pins < 16)
+    cols_pinsel_mask = 0
+    cols_pull_mask = 0
+    cols_pull_val = 0
+    for c in cols:
+        cols_pinsel_mask |= 0x3 << (c * 2)
+        if c < 8:  # PULL0 nibbles; pin >= 8 lives in PULL1, handled below
+            cols_pull_mask |= 0xF << (c * 4)
+            cols_pull_val |= 0x5 << (c * 4)
+    # PULL register holding the columns: pins 0-7 in PULL0 (0x300),
+    # pin 8 in PULL1 (0x304). Handle the second register only if needed.
+    extra_cols = [c for c in cols if c >= 8]
 
-    a = ArmAssembler(STUB_PATCH_ADDR)
+    a = ArmAssembler(dev["stub_patch_addr"])
 
     # Save Boot ROM handoff registers (r3, r12) + work registers (r5..r11)
     # Stack offsets after push {r3, r5..r12}:
@@ -299,7 +359,7 @@ def build_stage1_dualboot_stub(
     a.ldr_imm(9, 5, row["pull_off"])             # r9 = orig PULL for row
 
     # Mux GIO 7, 3, 2 -> GPIO (00) in PINSEL_G000
-    a.ldr_lit(0, 0x0000C0F0)
+    a.ldr_lit(0, cols_pinsel_mask)
     a.bic_reg(1, 6, 0)
     a.str_imm(1, 5, 0x200)
 
@@ -309,11 +369,27 @@ def build_stage1_dualboot_stub(
     a.str_imm(1, 5, row["pinsel_off"])
 
     # Enable pull-ups + input buffer (0x5 nibble) on GIO 7, 3, 2 in PULL0
-    a.ldr_lit(0, 0xF000FF00)
+    a.ldr_lit(0, cols_pull_mask & 0xFFFFFFFF)
     a.bic_reg(1, 8, 0)
-    a.ldr_lit(0, 0x50005500)
+    a.ldr_lit(0, cols_pull_val & 0xFFFFFFFF)
     a.orr_reg(1, 1, 0)
     a.str_imm(1, 5, 0x300)
+    if extra_cols:
+        # Save & configure PULL1 (0x304) pull-ups for column pins >= 8;
+        # original value stashed in scratch SDRAM (all regs are live).
+        a.ldr_imm(11, 5, 0x304)
+        a.ldr_lit(0, 0x33F00400)
+        a.str_imm(11, 0, 0)
+        mask1 = 0
+        val1 = 0
+        for c in extra_cols:
+            mask1 |= 0xF << ((c % 8) * 4)
+            val1 |= 0x5 << ((c % 8) * 4)
+        a.ldr_lit(0, mask1)
+        a.bic_reg(1, 11, 0)
+        a.ldr_lit(0, val1)
+        a.orr_reg(1, 1, 0)
+        a.str_imm(1, 5, 0x304)
 
     # Configure trigger row pin pull nibble for output mode (0x1)
     a.ldr_lit(0, row["pull_mask"])
@@ -353,6 +429,10 @@ def build_stage1_dualboot_stub(
     a.str_imm(6, 5, 0x200)
     a.str_imm(7, 5, row["pinsel_off"])
     a.str_imm(8, 5, 0x300)
+    if extra_cols:
+        a.ldr_lit(0, 0x33F00400)
+        a.ldr_imm(1, 0, 0)
+        a.str_imm(1, 5, 0x304)
     a.str_imm(9, 5, row["pull_off"])
 
     # Evaluate Phase A & Phase B (defeats GIO stuck at 0x00000000 or 0xFFFFFFFF)
@@ -380,13 +460,13 @@ def build_stage1_dualboot_stub(
     a.ldr_lit(6, 0x33F00000)                     # r6 = scratch header buffer in SDRAM
     a.mov_reg(1, 6)
     a.mov_imm(2, 0)                              # (0 >> 9) + 1 = 1 sector (512 bytes)
-    a.b_abs(EMMC_READ_FN, link=True)
+    a.b_abs(dev["emmc_read_fn"], link=True)
     a.cmp_imm(0, 0)
     a.b_label("fallback_stock", cond=ArmAssembler.NE)
 
     # Validate DM5B header fields
     a.ldr_imm(0, 6, 0)                           # magic
-    a.ldr_lit(1, DM5B_MAGIC)
+    a.ldr_lit(1, dev["magic"])
     a.cmp_reg(0, 1)
     a.b_label("fallback_stock", cond=ArmAssembler.NE)
 
@@ -407,7 +487,7 @@ def build_stage1_dualboot_stub(
     a.lsl_imm(0, 0, 9, cond=ArmAssembler.EQ)
     a.mov_reg(1, 8)
     a.sub_imm(2, 7, 1)                           # ((size - 1) >> 9) + 1 sectors
-    a.b_abs(EMMC_READ_FN, link=True)
+    a.b_abs(dev["emmc_read_fn"], link=True)
     a.cmp_imm(0, 0)
     a.b_label("fallback_stock", cond=ArmAssembler.NE)
 
@@ -429,16 +509,16 @@ def build_stage1_dualboot_stub(
     a.add_imm(13, 13, 36)                        # drop saved 9 regs
     a.mov_imm(0, 0)
     a.blx_reg(9)
-    a.b_abs(HOOK_EXIT_ADDR)
+    a.b_abs(dev["hook_exit_addr"])
 
     # Fallback: restore all registers, run original 0xA0000D64 instruction, resume stock loader
     a.label("fallback_stock")
     a.pop((1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12))
     a.cmp_imm(12, 0)
-    a.b_abs(HOOK_RESUME_ADDR)
+    a.b_abs(dev["hook_resume_addr"])
 
     code = a.assemble()
-    max_len = STUB_END_ADDR - STUB_PATCH_ADDR
+    max_len = dev["stub_end_addr"] - dev["stub_patch_addr"]
     if len(code) > max_len:
         raise RuntimeError(f"Stage-1 dual-boot stub overflow: {len(code)} > {max_len} bytes")
     return code
@@ -460,13 +540,14 @@ def build_dm5b_header(
     load_addr: int = DEFAULT_LOAD_ADDR,
     entry_addr: int = DEFAULT_ENTRY_ADDR,
     flags: int = 0,
+    magic: int = DM5B_MAGIC,
 ) -> bytes:
-    """Build 512-byte DM5B boot header for Slot 2."""
+    """Build 512-byte slot-2 boot header (DM5B magic by default; LS1B for LS-100)."""
     if not payload or len(payload) > MAX_SLOT2_PAYLOAD:
         raise ValueError(f"Slot-2 payload size {len(payload)} out of bounds (1..{MAX_SLOT2_PAYLOAD})")
     cksum = word_checksum32(payload)
     hdr = bytearray(SECTOR_SIZE)
-    struct.pack_into("<6I", hdr, 0, DM5B_MAGIC, len(payload), load_addr, entry_addr, cksum, flags)
+    struct.pack_into("<6I", hdr, 0, magic, len(payload), load_addr, entry_addr, cksum, flags)
     return bytes(hdr)
 
 
@@ -509,24 +590,30 @@ def build_dualboot_firmware(
     entry_addr: int = DEFAULT_ENTRY_ADDR,
     delay_iters: int = 0x1000,
     default_slot: int = 1,
+    device: str = "dm5",
 ) -> dict:
-    """Assemble and write the complete combined dual-boot `t2020_firm.bin`."""
+    """Assemble and write the complete combined dual-boot firmware image."""
+    dev = _device(device)
+    if entry_addr == DEFAULT_ENTRY_ADDR:
+        entry_addr = dev["default_entry_addr"]
     stock_fw = stock_fw_path.read_bytes()
     stock_sha = hashlib.sha256(stock_fw).hexdigest()
-    if len(stock_fw) != V151_SIZE or stock_sha != V151_SHA256:
+    if len(stock_fw) != dev["stock_size"] or stock_sha != dev["stock_sha256"]:
         raise ValueError(
-            f"Stock firmware mismatch: expected v1.51 ({V151_SIZE} B, {V151_SHA256}), "
+            f"Stock firmware mismatch: expected {dev['stock_label']} "
+            f"({dev['stock_size']} B, {dev['stock_sha256']}), "
             f"got ({len(stock_fw)} B, {stock_sha})"
         )
 
     # Verify hook site & zero tail in stock Stage-1 stub before patching
-    hook_off = HOOK_ADDR - SRAM_BASE
+    hook_off = dev["hook_addr"] - SRAM_BASE
     orig_hook = struct.unpack_from("<I", stock_fw, hook_off)[0]
     if orig_hook != 0xE35C0000:
-        raise ValueError(f"Unexpected instruction at 0x{HOOK_ADDR:08x}: 0x{orig_hook:08x}")
-    tail_off = STUB_PATCH_ADDR - SRAM_BASE
+        raise ValueError(f"Unexpected instruction at 0x{dev['hook_addr']:08x}: 0x{orig_hook:08x}")
+    tail_off = dev["stub_patch_addr"] - SRAM_BASE
     if any(stock_fw[tail_off:0x1000]):
-        raise ValueError("Expected all-zero free tail at 0x0DAC..0x0FFF in stock Stage-1 stub")
+        raise ValueError(
+            f"Expected all-zero free tail at 0x{tail_off:03x}..0x0FFF in stock Stage-1 stub")
 
     # Assemble Stage-1 dual-boot stub
     stub_code = build_stage1_dualboot_stub(
@@ -534,30 +621,37 @@ def build_dualboot_firmware(
         slot2_hdr_lba=SLOT2_HDR_LBA,
         delay_iters=delay_iters,
         default_slot=default_slot,
+        device=device,
     )
 
     # Prepare Slot-2 payload
     if slot2_bin_path is not None:
         slot2_payload = slot2_bin_path.read_bytes()
         slot2_desc = str(slot2_bin_path)
-    else:
+    elif dev["clone_patch"]:
         slot2_payload = make_cloned_v151_slot2(stock_fw, version_tag=clone_version, banner_tag=clone_banner)
         slot2_desc = f"cloned-v1.51(Ver {clone_version}0, {clone_banner})"
+    else:
+        # LS-100: plain clone of stock main image (version-string offsets
+        # not yet pinned, so no clone tagging patch).
+        slot2_payload = stock_fw[0x1000:]
+        slot2_desc = f"cloned-{dev['stock_label']}"
 
-    dm5b_hdr = build_dm5b_header(slot2_payload, load_addr=load_addr, entry_addr=entry_addr)
+    dm5b_hdr = build_dm5b_header(slot2_payload, load_addr=load_addr,
+                                 entry_addr=entry_addr, magic=dev["magic"])
 
     total_size = SLOT2_OFFSET + len(dm5b_hdr) + len(slot2_payload)
-    if total_size > PART1_MAX_BYTES:
+    if total_size > dev["part1_max_bytes"]:
         raise ValueError(
             f"Combined dual-boot image ({total_size} bytes) exceeds eMMC Partition 1 limit "
-            f"({PART1_MAX_BYTES} bytes = {PART1_MAX_SECTORS} sectors)"
+            f"({dev['part1_max_bytes']} bytes)"
         )
 
     # Build combined output image
     out = bytearray(total_size)
     out[0 : len(stock_fw)] = stock_fw
-    # Patch hook instruction at 0x0D64: b STUB_PATCH_ADDR
-    branch_delta = (STUB_PATCH_ADDR - (HOOK_ADDR + 8)) >> 2
+    # Patch hook instruction: b stub_patch_addr
+    branch_delta = (dev["stub_patch_addr"] - (dev["hook_addr"] + 8)) >> 2
     branch_insn = 0xEA000000 | (branch_delta & 0xFFFFFF)
     struct.pack_into("<I", out, hook_off, branch_insn)
     # Write dual-boot selector code into 0x0DAC..0x0FFF
@@ -573,13 +667,14 @@ def build_dualboot_firmware(
         "output": str(output_path),
         "total_bytes": total_size,
         "total_sectors": (total_size + SECTOR_SIZE - 1) // SECTOR_SIZE,
-        "part1_max_bytes": PART1_MAX_BYTES,
+        "device": device.lower(),
+        "part1_max_bytes": dev["part1_max_bytes"],
         "sha256": hashlib.sha256(out).hexdigest(),
         "default_slot": default_slot,
         "trigger_key": trigger_key.upper(),
-        "trigger_pins": KEY_MATRIX[trigger_key.upper()],
+        "trigger_pins": dev["key_matrix"][trigger_key.upper()],
         "stage1_patch_bytes": len(stub_code),
-        "stage1_free_remaining": (STUB_END_ADDR - STUB_PATCH_ADDR) - len(stub_code),
+        "stage1_free_remaining": (dev["stub_end_addr"] - dev["stub_patch_addr"]) - len(stub_code),
         "slot1_bytes": len(stock_fw) - 0x1000,
         "slot2_offset": SLOT2_OFFSET,
         "slot2_hdr_lba": SLOT2_HDR_LBA,
@@ -597,22 +692,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     default_fw = repo / "build/v151/st1/res251.bin"
     default_out = repo / "build/t2020_firm_dualboot.bin"
 
-    ap = argparse.ArgumentParser(description="Build dual-boot Olympus DM-5 firmware image (t2020_firm.bin)")
-    ap.add_argument("--stock-fw", type=Path, default=default_fw, help="Path to unmodified v1.51 res251.bin")
+    ap = argparse.ArgumentParser(description="Build dual-boot Olympus DM-5 / LS-100 firmware image")
+    ap.add_argument("--device", default="dm5", choices=sorted(DEVICES), help="Target device (default: dm5)")
+    ap.add_argument("--stock-fw", type=Path, default=None,
+                    help="Path to unmodified stock firmware (default: build/v151/st1/res251.bin for dm5, "
+                         "build/ls100/st1/t4018_firm.bin for ls100)")
     ap.add_argument("--slot2-bin", type=Path, default=None, help="Custom Slot-2 raw SDRAM binary (default: cloned v1.51)")
     ap.add_argument("--clone-version", default="1.52", help="4-char version string for cloned Slot-2 OS (default: 1.52)")
     ap.add_argument("--clone-banner", default="110920-02", help="9-char UART0 build string for cloned Slot-2 OS")
-    ap.add_argument("--trigger-key", default="F1", choices=sorted(KEY_MATRIX.keys()), help="Key held at power-on to boot alternate slot")
+    ap.add_argument("--trigger-key", default="F1", help="Key held at power-on to boot alternate slot")
     ap.add_argument("--default-slot", type=int, default=1, choices=(1, 2), help="Slot booted on normal power-on (1=stock, 2=custom)")
     ap.add_argument("--load-addr", type=lambda s: int(s, 0), default=DEFAULT_LOAD_ADDR, help="Slot-2 SDRAM load address")
     ap.add_argument("--entry-addr", type=lambda s: int(s, 0), default=DEFAULT_ENTRY_ADDR, help="Slot-2 entry address")
-    ap.add_argument("-o", "--output", type=Path, default=default_out, help="Output dual-boot firmware .bin path")
+    ap.add_argument("-o", "--output", type=Path, default=None, help="Output dual-boot firmware .bin path")
     ap.add_argument("--json", action="store_true", help="Print metadata as JSON")
     args = ap.parse_args(argv)
 
+    stock_fw = args.stock_fw or (
+        repo / "build/ls100/st1/t4018_firm.bin" if args.device == "ls100" else default_fw)
+    output = args.output or (
+        repo / "build/t4018_firm_dualboot.bin" if args.device == "ls100" else default_out)
     info = build_dualboot_firmware(
-        stock_fw_path=args.stock_fw,
-        output_path=args.output,
+        stock_fw_path=stock_fw,
+        output_path=output,
+        device=args.device,
         slot2_bin_path=args.slot2_bin,
         trigger_key=args.trigger_key,
         clone_version=args.clone_version,
@@ -625,7 +728,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(info, indent=2))
     else:
         print(
-            f"Built {info['output']} ({info['total_bytes']:,} B, {info['total_sectors']} sectors / {PART1_MAX_SECTORS} max): "
+            f"Built {info['output']} ({info['total_bytes']:,} B, {info['total_sectors']} sectors): "
             f"trigger={info['trigger_key']} (GIO {info['trigger_pins'][0]}/{info['trigger_pins'][1]}), "
             f"stub={info['stage1_patch_bytes']} B ({info['stage1_free_remaining']} B spare), "
             f"slot2={info['slot2_source']}"

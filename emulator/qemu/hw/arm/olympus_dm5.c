@@ -91,7 +91,13 @@ typedef struct DM5MmioEvent {
  * (pinned LS100-UI: LCDC timing struct at firmware 0x30099a7a has
  * H total/active 194/176, V total/active 238/220; IMC layer stride
  * 352 B = 176 RGB565 px, size reg 0x00dc00b0; panel interface
- * RGB666, UI layer RGB565). DM-5 stays 240x320. */
+ * RGB666, UI layer RGB565). DM-5 stays 240x320.
+ * dsp_desc_base: idsp driver channel descriptor array in firmware BSS
+ * (3 channels, stride 0x68; +4 tx hdr ptr, +8 rx hdr ptr, +0x14 tx
+ * data ptrs, +0x3c rx data ptrs). Firmware-version-specific:
+ * DM-5 v1.51 = 0x31796ff0, LS-100 v1.40 = 0x3188b970 (literal at
+ * 0x30167758, next to the 0xC002003C IPC literal at 0x3016775c;
+ * channel init FUN_30167e9e, tx trigger FUN_301674d4). */
 typedef struct OlympusBoard {
     const char *name;
     uint32_t entry_offset;
@@ -100,14 +106,17 @@ typedef struct OlympusBoard {
     int key_nrows;
     uint8_t key_cols[4];
     int key_ncols;
+    uint32_t dsp_desc_base;
 } OlympusBoard;
 static const OlympusBoard olympus_dm5_board = {
     "olympus-dm5", 0, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
     { 86, 108, 109, 85, 0 }, 4, { 7, 3, 2, 0 }, 3,
+    0x31796ff0U,
 };
 static const OlympusBoard olympus_ls100_board = {
     "olympus-ls100", 0xCC, 176, 220,
     { 86, 108, 109, 85, 111 }, 5, { 7, 3, 2, 8 }, 4,
+    0x3188b970U,
 };
 
 typedef struct DM5State {
@@ -732,7 +741,7 @@ static void dm5_dsp_dvm_process(DM5State *s, int ch)
 
 static void dm5_dsp_handle_tx(DM5State *s, int ch)
 {
-    uint32_t desc_base = 0x31796ff0U + (uint32_t)ch * 0x68U;
+    uint32_t desc_base = s->board->dsp_desc_base + (uint32_t)ch * 0x68U;
     uint32_t tx_hdr_ptr = 0;
     uint32_t tx_data_ptr = 0;
     address_space_read(&address_space_memory, desc_base + 4U,
@@ -1105,12 +1114,13 @@ static void dm5_dsp_boot_cb(void *opaque)
             return;
         }
         /*
-         * Read ch0 DSP->ARM shared header pointer from *(uint32_t *)0x31796ff8
-         * (initialized by idsp driver FUN_301c55e2) and deliver boot-ready message
+         * Read ch0 DSP->ARM shared header pointer from
+         * *(uint32_t *)(dsp_desc_base + 8) (initialized by the idsp
+         * driver channel init) and deliver boot-ready message
          * 0x00FF4000 (len=0) expected 3x by FUN_301d2374 (states 0x3e5..0x3e7).
          */
         uint32_t hdr_addr = 0;
-        address_space_read(&address_space_memory, 0x31796ff8U,
+        address_space_read(&address_space_memory, s->board->dsp_desc_base + 8U,
                            MEMTXATTRS_UNSPECIFIED, &hdr_addr, 4);
         hdr_addr = le32_to_cpu(hdr_addr);
         if (hdr_addr >= DM5_SDRAM_BASE && hdr_addr + 8 <= DM5_SDRAM_BASE + DM5_SDRAM_SIZE) {
@@ -1137,7 +1147,7 @@ static void dm5_dsp_boot_cb(void *opaque)
         if (s->dsp_rx_busy[ch]) {
             break;
         }
-        uint32_t desc_base = 0x31796ff0U + (uint32_t)ch * 0x68U;
+        uint32_t desc_base = s->board->dsp_desc_base + (uint32_t)ch * 0x68U;
         uint32_t rx_hdr_ptr = 0;
         uint32_t rx_data_ptr = 0;
         address_space_read(&address_space_memory, desc_base + 8U,

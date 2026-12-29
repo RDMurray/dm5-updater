@@ -526,18 +526,92 @@ def build_emmc_image(
     }
 
 
+# LS-100 factory layout (REPORT-LS100-B, MBR template in firmware):
+LS100_P0_LBA, LS100_P0_SECTORS = 1, 130945          # raw firmware partition
+LS100_B_LBA, LS100_B_SECTORS = 131295, 1048353      # B: system (FAT16 on HW)
+LS100_USER_LBA = 1187840                            # user, resized to disk on HW
+
+
+def build_ls100_emmc_image(
+    firmware_path: Path,
+    output_path: Path,
+    user_sectors: int = 262144,
+    extra_user_dir: Optional[Path] = None,
+) -> dict:
+    """Build LS-100 eMMC image with factory partition LBAs.
+
+    B:/user are FAT32 here (builder limitation; hardware B: is FAT16) and
+    the user partition is truncated to `user_sectors` for emulator use --
+    MBR start LBAs match hardware, sizes for B: match, user size does not.
+    Resource files (omf/alarm/guide/manual) are embedded in the firmware
+    image and staged by the update engine, so B: starts near-empty.
+    """
+    fw_bytes = firmware_path.read_bytes()
+    fw_sectors = (len(fw_bytes) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    if fw_sectors > LS100_P0_SECTORS:
+        raise ValueError(
+            f"Firmware ({len(fw_bytes)} B) exceeds LS-100 p0 capacity "
+            f"({LS100_P0_SECTORS * SECTOR_SIZE} B)")
+    total_sectors = LS100_USER_LBA + user_sectors
+
+    part_b = Fat32Partition(LS100_B_SECTORS, "LS100_SYS", LS100_B_LBA)
+    for d in ["system", "system/update", "system/omf", "system/img",
+              "system/checker", "system/alarm"]:
+        part_b.mkdir(d)
+    part_user = Fat32Partition(user_sectors, "OLYMPUS_LS100", LS100_USER_LBA)
+    for folder in ["RECORDER"] + [f"RECORDER/FOLDER_{c}" for c in "ABCDEFG"] + \
+            ["System", "System/Update"]:
+        part_user.mkdir(folder)
+    user_files = 0
+    if extra_user_dir is not None and extra_user_dir.exists():
+        for pth in sorted(extra_user_dir.rglob("*")):
+            if pth.is_file():
+                part_user.add_file(pth.relative_to(extra_user_dir).as_posix(),
+                                   pth.read_bytes())
+                user_files += 1
+
+    mbr = bytearray(SECTOR_SIZE)
+    for i, (typ, lba, secs) in enumerate([
+            (0x06, LS100_P0_LBA, LS100_P0_SECTORS),
+            (0x06, LS100_B_LBA, LS100_B_SECTORS),
+            (0x0B, LS100_USER_LBA, user_sectors)]):
+        struct.pack_into("<BBBBBBBBII", mbr, 446 + 16 * i,
+                         0x00, 0xFE, 0xFF, 0xFF, typ, 0xFE, 0xFF, 0xFF, lba, secs)
+    mbr[510:512] = b"\x55\xAA"
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "wb") as fp:
+        fp.truncate(total_sectors * SECTOR_SIZE)
+        fp.seek(0)
+        fp.write(bytes(mbr))
+        fp.seek(BOOT_FW_SECTOR * SECTOR_SIZE)
+        fp.write(fw_bytes)
+        part_b.write_to(fp, LS100_B_LBA * SECTOR_SIZE)
+        part_user.write_to(fp, LS100_USER_LBA * SECTOR_SIZE)
+    return {
+        "output": str(output_path), "device": "ls100",
+        "total_bytes": total_sectors * SECTOR_SIZE,
+        "firmware": str(firmware_path), "firmware_bytes": len(fw_bytes),
+        "firmware_sha256": hashlib.sha256(fw_bytes).hexdigest(),
+        "user_file_count": user_files,
+        "part_p0_lba": LS100_P0_LBA, "part_b_lba": LS100_B_LBA,
+        "part_user_lba": LS100_USER_LBA,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     repo = Path(__file__).resolve().parents[2]
     default_fw = repo / "build/v151/st1/res251.bin"
     default_st2 = repo / "build/v151/st2"
     default_out = repo / "build/emmc_v151.img"
 
-    ap = argparse.ArgumentParser(description="Build virtual eMMC disk image for Olympus DM-5 emulator")
-    ap.add_argument("--fw", type=Path, default=default_fw, help="Path to unmodified firmware .bin")
+    ap = argparse.ArgumentParser(description="Build virtual eMMC disk image for Olympus DM-5 / LS-100 emulator")
+    ap.add_argument("--device", default="dm5", choices=("dm5", "ls100"))
+    ap.add_argument("--fw", type=Path, default=None, help="Path to firmware .bin")
     ap.add_argument("--st2-dir", type=Path, default=default_st2, help="Path to extracted st2 directory")
     ap.add_argument("--no-st2", action="store_true", help="Do not populate st2 files")
     ap.add_argument("--user-dir", type=Path, default=None, help="Optional directory copied onto C:/")
-    ap.add_argument("-o", "--output", type=Path, default=default_out, help="Output raw eMMC image path")
+    ap.add_argument("-o", "--output", type=Path, default=None, help="Output raw eMMC image path")
     ap.add_argument(
         "--region",
         choices=sorted(REGION_CODES.keys()),
@@ -552,10 +626,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--json", action="store_true", help="Print build metadata as JSON")
     args = ap.parse_args(argv)
 
+    if args.device == "ls100":
+        info = build_ls100_emmc_image(
+            firmware_path=args.fw or repo / "build/ls100/st1/t4018_firm.bin",
+            output_path=args.output or repo / "build/emmc_ls100.img",
+            extra_user_dir=args.user_dir)
+        print(json.dumps(info, indent=2) if args.json else
+              f"Built {info['output']} ({info['total_bytes'] // (1024*1024)} MiB)")
+        return 0
     info = build_emmc_image(
-        firmware_path=args.fw,
+        firmware_path=args.fw or default_fw,
         st2_dir=None if args.no_st2 else args.st2_dir,
-        output_path=args.output,
+        output_path=args.output or default_out,
         extra_user_dir=args.user_dir,
         region=args.region,
         model=args.model,

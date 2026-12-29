@@ -4,7 +4,7 @@ The official Olympus DM-5 firmware installer no longer works on recent Windows v
 
 [Download DM5Updater.exe](https://github.com/RDMurray/dm5-updater/releases/latest/download/DM5Updater.exe) · [Latest release](https://github.com/RDMurray/dm5-updater/releases/latest)
 
-Charge the recorder and connect it in USB mass-storage mode. Run `DM5Updater.exe`, approve the administrator prompt, and select the recorder and firmware. The app downloads firmware 1.51 on first use. For 1.30, supply the original Olympus installer or extracted firmware image. For custom or dual-boot images, select **Custom image for DM-5 (advanced)** or **Custom image for LS-100 (advanced)** — the target model is explicit, and the image must fit that model’s Partition 1 — and confirm the warning prompt. Keep the recorder connected until the update finishes.
+Charge the recorder and connect it in USB mass-storage mode. Run `DM5Updater.exe`, approve the administrator prompt, and select the recorder and firmware. The app downloads DM-5 firmware 1.51 and LS-100 firmware 1.40 on first use (the LS-100 installer from its preserved copy on archive.org, since Olympus no longer offers it; the download is verified against the known SHA-256 hashes before use). For DM-5 1.30, supply the original Olympus installer or extracted firmware image. For custom or dual-boot images, select **Custom image for DM-5 (advanced)** or **Custom image for LS-100 (advanced)** — the target model is explicit, and the image must fit that model’s Partition 1 — and confirm the warning prompt. Keep the recorder connected until the update finishes.
 
 The updater handles the firmware stage only.
 

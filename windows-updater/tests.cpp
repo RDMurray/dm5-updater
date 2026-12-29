@@ -216,6 +216,16 @@ static void test_custom_and_cli() {
       "custom LS-100 profile with DM-5 stock image");
   reject_conflicting_stock(good_img, 21, fake_stock, std::size(fake_stock));
 
+  // LS-100 1.40 downloads automatically from the preserved archive.org
+  // copy; DM-5 1.30 and custom profiles have no download source.
+  const DownloadSource *ls100_dl = download_source(FW[2]);
+  if (!ls100_dl || string(ls100_dl->host) != "archive.org" ||
+      string(ls100_dl->path) !=
+          "/download/olympus-ls-100-firmware-v140/LS100_FWUPDATE_V140.exe")
+    throw Error("LS-100 download source is wrong");
+  if (download_source(FW[1]) || download_source(ls100_custom))
+    throw Error("Profile without a download source gained one");
+
   // Recorder labels derive from the model ID.
   if (string(model_name(29)) != "Olympus LS-100" ||
       string(model_name(21)) != "Olympus DM-5")

@@ -96,5 +96,62 @@ class TestLS100Boot(unittest.TestCase):
             finally:
                 emu.close(terminate=True)
 
+
+    def test_rtc_date_write_staged_across_segments(self):
+        """Multi-register RTC date writes must not normalise an
+        intermediate date: April 15 -> May 31 (register order dom,
+        month, year, one I2C segment per register as the firmware
+        writes them) must not pass through April 31 -> May 1, and
+        Feb 29 written from a non-leap year must land in the leap
+        year. Driven through the checker shell `rtc` commands with
+        register readback."""
+        import build_emmc_image as be
+        from dm5_protocol import DM5Emulator
+        with tempfile.TemporaryDirectory() as td:
+            emmc = Path(td) / "emmc.img"
+            omf_dir = next((p for p in (REPO / "build/v130/st2",
+                                        REPO / "build/v151/st2")
+                            if (p / "res250.bin").exists()), None)
+            be.build_ls100_emmc_image(FW, emmc, user_sectors=65536,
+                                      omf_dir=omf_dir)
+            emu = DM5Emulator(qmp_port=4754, uart_port=4755, ctl_port=4756)
+            emu.launch(fw_path=FW, emmc_path=emmc, machine="olympus-ls100",
+                       qemu_bin=QEMU, wait_ready_s=30.0)
+            try:
+                deadline = time.monotonic() + 90
+                while "GblEvtSetActiveLCD" not in emu.uart.read_all():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.25)
+                time.sleep(5)
+                emu.uart.exec_shell("add_rtc", wait_s=2.0)
+                emu.uart.exec_shell("rtc open", wait_s=2.0)
+
+                def rtc_write(reg, bcd):
+                    # Checker arguments are decimal raw byte values.
+                    out = emu.uart.exec_shell(f"rtc write {reg} {bcd}",
+                                              wait_s=1.6)
+                    self.assertIn("recv_state", out, out)
+
+                def rtc_read(reg):
+                    out = emu.uart.exec_shell(f"rtc read {reg}", wait_s=1.6)
+                    m = re.search(r"recv_data\s+0x'([0-9a-fA-F]+) '", out)
+                    self.assertIsNotNone(m, out)
+                    return int(m.group(1), 16)
+
+                def set_date(dom, month, year):
+                    rtc_write(4, dom)
+                    rtc_write(5, month)
+                    rtc_write(6, year)
+                    self.assertEqual(
+                        [rtc_read(4), rtc_read(5), rtc_read(6)],
+                        [dom, month, year])
+
+                set_date(0x15, 0x04, 0x25)   # 2025-04-15
+                set_date(0x31, 0x05, 0x25)   # -> 2025-05-31, not May 1
+                set_date(0x28, 0x02, 0x25)   # 2025-02-28
+                set_date(0x29, 0x02, 0x24)   # -> 2024-02-29
+            finally:
+                emu.close(terminate=True)
+
 if __name__ == "__main__":
     unittest.main()

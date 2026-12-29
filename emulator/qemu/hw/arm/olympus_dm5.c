@@ -327,6 +327,8 @@ typedef struct DM5State {
     int64_t rtc_base_host;
     int64_t rtc_base_virt_ns;
     uint8_t rtc_regs[16]; /* non-time regs 7..15 (osc adj, alarms, ctrl) */
+    uint8_t rtc_stage[7]; /* staged time registers (see dm5_r2023_write) */
+    uint8_t rtc_stage_mask; /* bit per staged reg 0..6 */
 
     /* SPI0 (0xC0120000), SPI1 (0xC0130000), SPI2 (0x40130000) + virtual sbprc regs */
     uint32_t spi_tx[3];
@@ -2412,6 +2414,9 @@ static uint8_t dm5_r2023_read(DM5State *s, int reg)
     if (reg >= 7) {
         return s->rtc_regs[reg];
     }
+    if (s->rtc_stage_mask & (1U << reg)) {
+        return s->rtc_stage[reg];
+    }
     dm5_r2023_now(s, &tm);
     switch (reg) {
     case 0: return dm5_bcd(tm.tm_sec);
@@ -2424,23 +2429,75 @@ static uint8_t dm5_r2023_read(DM5State *s, int reg)
     }
 }
 
+/* Time fields are staged in a register file, like the real chip:
+ * writes land in rtc_stage and are only converted to the ticking
+ * clock once they form a valid date. Converting per byte lets
+ * mktime normalise an intermediate date (writing May 31 from
+ * April 15 passes through April 31 -> May 1, losing the day;
+ * Feb 29 from a non-leap year similarly), and the firmware writes
+ * one register per I2C segment, so staging must persist across
+ * segments, not just within one. While the staged date is invalid
+ * reads return the staged registers, as the chip would. Untouched
+ * fields keep their current values, so partial writes preserve
+ * the rest of the clock. */
+static bool dm5_r2023_stage_valid(DM5State *s, struct tm *tm)
+{
+    static const int days_in_month[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+    int year = tm->tm_year + 1900;
+    int dim = days_in_month[tm->tm_mon];
+    if (tm->tm_mon == 1 &&
+        ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+        dim = 29;
+    }
+    (void)s;
+    return tm->tm_mday >= 1 && tm->tm_mday <= dim;
+}
+
 static void dm5_r2023_write(DM5State *s, int reg, uint8_t val)
 {
     struct tm tm;
+    int r;
     if (reg >= 7) {
         s->rtc_regs[reg] = val;
         return;
     }
-    dm5_r2023_now(s, &tm);
-    switch (reg) {
-    case 0: tm.tm_sec = dm5_unbcd(val) % 60; break;
-    case 1: tm.tm_min = dm5_unbcd(val) % 60; break;
-    case 2: tm.tm_hour = dm5_unbcd(val) % 24; break;
-    case 3: return; /* day-of-week follows the date */
-    case 4: tm.tm_mday = 1 + (dm5_unbcd(val) - 1) % 31; break;
-    case 5: tm.tm_mon = (dm5_unbcd(val & 0x1F) - 1) % 12; break;
-    default: tm.tm_year = 100 + dm5_unbcd(val); break; /* 20xx */
+    if (!s->rtc_stage_mask) {
+        /* Seed untouched fields from the running clock. */
+        dm5_r2023_now(s, &tm);
+        s->rtc_stage[0] = dm5_bcd(tm.tm_sec);
+        s->rtc_stage[1] = dm5_bcd(tm.tm_min);
+        s->rtc_stage[2] = dm5_bcd(tm.tm_hour);
+        s->rtc_stage[3] = (uint8_t)(tm.tm_wday & 7);
+        s->rtc_stage[4] = dm5_bcd(tm.tm_mday);
+        s->rtc_stage[5] = dm5_bcd(tm.tm_mon + 1);
+        s->rtc_stage[6] = dm5_bcd((tm.tm_year + 1900) % 100);
     }
+    s->rtc_stage[reg] = val;
+    s->rtc_stage_mask |= (uint8_t)(1U << reg);
+
+    /* Untouched fields take the running clock's current values. */
+    dm5_r2023_now(s, &tm);
+    for (r = 0; r < 7; r++) {
+        uint8_t v = s->rtc_stage[r];
+        if (!(s->rtc_stage_mask & (1U << r))) {
+            continue;
+        }
+        switch (r) {
+        case 0: tm.tm_sec = dm5_unbcd(v) % 60; break;
+        case 1: tm.tm_min = dm5_unbcd(v) % 60; break;
+        case 2: tm.tm_hour = dm5_unbcd(v) % 24; break;
+        case 3: break; /* day-of-week follows the date */
+        case 4: tm.tm_mday = 1 + (dm5_unbcd(v) - 1) % 31; break;
+        case 5: tm.tm_mon = (dm5_unbcd(v & 0x1F) - 1) % 12; break;
+        default: tm.tm_year = 100 + dm5_unbcd(v); break; /* 20xx */
+        }
+    }
+    if (!dm5_r2023_stage_valid(s, &tm)) {
+        return; /* keep staging until the date is valid */
+    }
+    s->rtc_stage_mask = 0;
     tm.tm_isdst = -1;
     s->rtc_base_host = (int64_t)mktime(&tm);
     s->rtc_base_virt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);

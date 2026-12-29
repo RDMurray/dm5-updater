@@ -116,3 +116,20 @@ python emulator/control/dm5ctl.py start --boot sram --emmc build/emmc_dualboot.i
 python -m unittest discover -s emulator/tests -v
 ```
 Verifies eMMC 3-partition layout & `DM-5` factory parameters, Stage-1 dual-boot builder & `DM5B` checksums (`test_dualboot.py`), `boot=sram` dual-boot E2E (default Slot 1, `F1`-held Slot 2 `Ver 1.520`, and corrupted Slot-2 fallback in `test_dualboot_e2e.py`), full-system boot with ARMv6 MMU, UART0 debug shell tasks (`USRAPP`/`KEYCNT`/`TTSCNT`), LCD rendering & keypad navigation, and synthesized Nuance TTS speech audio quality via SPXK701 `OMX.NEC.EL.SRC`.
+
+## Olympus LS-100 (branch `ls100`)
+
+Same EMMA Mobile-1 D512 SoC; machine `olympus-ls100` shares the DM-5
+machine file via a board config (entry +0xCC, 5x4 key matrix, LCD
+resolution unknown — 240x320 placeholder). See
+[`docs/ls100-hardware-spec.md`](docs/ls100-hardware-spec.md) and
+[`ghidra/ls100/README.md`](ghidra/ls100/README.md).
+
+```sh
+python3 emulator/tools/extract_firmware.py --device ls100 LS100_FWUPDATE_V140.exe
+python3 emulator/tools/build_emmc_image.py --device ls100
+python3 emulator/tools/build_dualboot_image.py --device ls100
+qemu-system-arm -M olympus-ls100 -kernel build/ls100/st1/t4018_firm.bin \
+  -drive file=build/emmc_ls100.img,if=none,id=emmc,format=raw \
+  -append boot=sram -display none -serial stdio -serial null
+```

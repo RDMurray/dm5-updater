@@ -23,12 +23,22 @@ verified independently in the LS-100 binary.
   128 KB SRAM. Peripherals incl. clock/PLL 0xc0110000, IRQ 0xc0020000,
   GIO 0xc0050000, CHG 0xc0140000, eMMC/SD 0x50090000, SBPRC SPI0 0xc0120000.
 - **Codec: Analog Devices ADAU1761** (verified driver, SigmaDSP
-  program loading, 44.1/48/88.2/96 kHz, ALC/limiter/EQ). I2C strap
-  (0x38–0x3b) unpinned. EMMA DSP `.em1` modules in `B:/system/omf/`.
+  program loading, 44.1/48/88.2/96 kHz, ALC/limiter/EQ). I2C0 slave
+  **0x38** (traced + codec wrapper), 16-bit subaddress, write-only in
+  firmware (no ID/PLL-lock polling; fixed delay after PLL write).
+  Second I2C0 slave **0x09** (identity unknown): init 0x04=0x80,
+  0x11=0x0C, 0x12=0xFF; reg 0x11 RMW enable bits in play/rec paths.
+  EMMA DSP `.em1` modules in `B:/system/omf/`.
 - **SBPRC sub-processor**: always-on power/charge/key-int/backlight +
   57-pin GPIO expander (phantom 48/24 V, input select, gain, LCD/USB
-  reset, LEDs…). Register read/write via SPI0; part unknown; its
-  firmware is **not** in the update package.
+  reset, LEDs…). Register read/write via **SPI0** (word
+  `(reg&0x7F)<<9|data`, read bit 0x100; DM-5 SBPRC is SPI1, LS-100
+  LCD is SPI1); part unknown; its firmware is **not** in the update
+  package. Traced regs: 0x01 status (bit0 waited-for-1 in
+  power-off/suspend), 0x03/0x04 status/card-detect (bit0 active-low,
+  verified CARD IN/OUT), 0x05–0x08 GPIO data, 0x0A–0x0D direction,
+  0x46/0x47/0x49/0x4C backlight PWM (0x49 duty ramp), 0x52 ADC ctrl,
+  0x55/0x62 ADC results (battery thresholds in FUN_30073746).
 - Storage: internal eMMC (4 GB published) + microSD, FAT12/16/32.
   Factory layout: p0 raw firmware LBA 1, 130,945 sectors; B: system
   LBA 131,295, 1,048,353 sectors (FAT16 on hardware); user LBA
@@ -47,7 +57,9 @@ verified independently in the LS-100 binary.
   keys; menus render.
 - USB: MSC + audio class + HID, host mode, charging 400/700 mA.
   VID 0x07b4; **PID unknown** (needs `lsusb` on hardware).
-- RTC: Ricoh R2023 (high confidence). Battery LI-50B (published).
+- RTC: Ricoh R2023 (high confidence), I2C1 slave 0x32, 4-bit register
+  pointer in high nibble, regs 0–6 BCD time, reg 0xF bit1 validity.
+  Battery LI-50B (published).
 - Keys: 5×4 matrix rows GIO 86,108,109,85,111 × cols 7,3,2,8
   active-low, EMMA-direct scan; button names not in firmware.
   F1-analog row85/col7 inferred from DM5 wiring, unconfirmed.
@@ -72,6 +84,9 @@ stock. Builder: `emulator/tools/build_dualboot_image.py --device ls100`.
 ## Open items
 
 USB PID/LUNs (`lsusb`), trigger-button press test, flag 0x8051,
-LCD controller part, SBPRC part/protocol/watchdog, ADAU1761
-I2C strap, BOOT_SEL/SD-boot strapping, C:/D: mapping, version-string
+LCD controller part (geometry/timing pinned 176×220, see above),
+SBPRC part/watchdog/interrupt line and reg-1 bit mapping, slave-0x09
+identity, BOOT_SEL/SD-boot strapping, C:/D: mapping, version-string
 offsets for clone tagging. Board photos would settle several.
+(ADAU1761 strap and SBPRC bus/register behaviour pinned by
+REPORT-LS100-CODEC trace work.)

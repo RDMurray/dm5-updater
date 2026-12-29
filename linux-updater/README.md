@@ -24,12 +24,12 @@ The CLI infers the installer version from the image length and SHA-256.
 | 1.30 | `build/v130/st1/res251.bin` | 14,242,828 | `1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9` |
 | 1.51 | `build/v151/st1/res251.bin` | 14,619,660 | `d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b` |
 
-To flash a custom or dual-boot image (such as `build/t2020_firm_dualboot.bin`), pass `--allow-custom-image`. Stock SHA-256 verification remains enforced by default; `--allow-custom-image` logs a warning and still verifies that the image fits within eMMC Partition 1 (`<= 70,188,032` bytes / `137,086` sectors) and contains a valid ARM Stage-1 branch at offset `0x0` and ARM SDRAM reset vector (`0xE59FF018`) at offset `0x1000`:
+To flash a custom or dual-boot image (such as `build/t2020_firm_dualboot.bin`), pass `--allow-custom-image` with an explicit `--device dm5` or `--device ls100` target model; unknown images without one are refused, as is a recognised stock image whose model conflicts with `--device`. Stock SHA-256 verification remains enforced by default; `--allow-custom-image` logs a warning and still verifies that the image fits within eMMC Partition 1 (`<= 70,188,032` bytes / `137,086` sectors) and contains a valid ARM Stage-1 branch at offset `0x0` and ARM SDRAM reset vector (`0xE59FF018`) at offset `0x1000`:
 
 ```sh
 sudo ./linux-updater/dm5-update update \
   --firmware build/t2020_firm_dualboot.bin \
-  --allow-custom-image \
+  --allow-custom-image --device dm5 \
   --mount "/run/media/$USER/DM-5"
 ```
 
@@ -97,3 +97,14 @@ The first Fedora hardware trial found the automounted FAT partition on LUN 0. Th
 A second recorder, also on 1.51, completed the full reflash path. The single-block read on LUN 0 succeeded before unmount and returned current NOT READY on the same handle after `E4 00`. The USB capture confirmed `E4 03` returned GOOD about four seconds after submission. The recorder then disconnected and re-enumerated on the same USB port about ten seconds later. Fedora mounted the FAT volume again, and a read-only `E0 02` query confirmed `Ver 1.51`.
 
 The same recorder subsequently downgraded from 1.51 to 1.30 and upgraded back to 1.51. The USB capture recorded GOOD for `E4 03` in both directions, after 4.6 seconds for 1.30 and 3.9 seconds for 1.51. The recorder re-enumerated and Fedora remounted it after each flash. Separate `E0 02` queries after the two reboots reported `Ver 1.30` and `Ver 1.51`, respectively.
+
+## Olympus LS-100
+
+The same application handles the LS-100 (E0 0B DeviceID 29; DM-5 is 21).
+Stock LS-100 v1.40 (`t4018_firm.bin`, 16,438,284 B, SHA-256
+`8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3`) is
+recognised by hash; custom/dual-boot images need
+`--device ls100 --allow-custom-image` (cap 67,043,840 B). LS-100 USB PID
+is unknown, so any Olympus mass-storage volume is probed and gated by
+DeviceID; firmware/recorder mismatch is refused before staging.
+Not yet hardware-tested on an LS-100.

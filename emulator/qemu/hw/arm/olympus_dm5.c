@@ -85,7 +85,30 @@ typedef struct DM5MmioEvent {
     uint8_t is_write;
 } DM5MmioEvent;
 
+/* Board config: EMMA Mobile-1 D512 SoC is shared; these are the
+ * board-level deltas. LS-100: entry +0xCC, 5x4 key matrix (rows
+ * 86,108,109,85,111 x cols 7,3,2,8; REPORT-LS100-B), LCD resolution
+ * unknown (240x320 placeholder, RGB666 on hardware). */
+typedef struct OlympusBoard {
+    const char *name;
+    uint32_t entry_offset;
+    int lcd_width, lcd_height;
+    uint8_t key_rows[5];
+    int key_nrows;
+    uint8_t key_cols[4];
+    int key_ncols;
+} OlympusBoard;
+static const OlympusBoard olympus_dm5_board = {
+    "olympus-dm5", 0, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
+    { 86, 108, 109, 85, 0 }, 4, { 7, 3, 2, 0 }, 3,
+};
+static const OlympusBoard olympus_ls100_board = {
+    "olympus-ls100", 0xCC, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
+    { 86, 108, 109, 85, 111 }, 5, { 7, 3, 2, 8 }, 4,
+};
+
 typedef struct DM5State {
+    const OlympusBoard *board;
     ARMCPU *cpu;
     qemu_irq cpu_irq;
     qemu_irq cpu_fiq;
@@ -148,7 +171,7 @@ typedef struct DM5State {
     uint32_t key_mask;       /* logical DM-5 button bitmask */
     uint32_t boot_key_mask;  /* initial keys held from reset (-append bootkey=...) */
     uint32_t key_release_pending;
-    int64_t key_down_ns[12];
+    int64_t key_down_ns[20];
     QEMUTimer *key_release_timer;
     bool hold_switch;
     bool power_switch;
@@ -1097,7 +1120,7 @@ static void dm5_vsync_cb(void *opaque)
 static void dm5_key_schedule_release(DM5State *s)
 {
     int64_t earliest = INT64_MAX;
-    for (int b = 0; b < 12; b++) {
+    for (int b = 0; b < 20; b++) {
         if (s->key_release_pending & (1U << b)) {
             int64_t target = s->key_down_ns[b] + DM5_KEY_MIN_HOLD_NS;
             if (target < earliest) {
@@ -1116,7 +1139,7 @@ static void dm5_key_release_cb(void *opaque)
 {
     DM5State *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    for (int b = 0; b < 12; b++) {
+    for (int b = 0; b < 20; b++) {
         uint32_t bit = 1U << b;
         if ((s->key_release_pending & bit) && (now - s->key_down_ns[b] >= DM5_KEY_MIN_HOLD_NS)) {
             s->key_mask &= ~bit;
@@ -1171,33 +1194,30 @@ static uint64_t dm5_apb_read(void *opaque, hwaddr offset, unsigned size)
                  * (0xC0140300 nibble bit 2) so Stage-1 and OS code must configure pinmux accurately. */
                 val = s->gio_in[bank];
                 if (bank == 0) {
-                    static const uint8_t row_pin[4]  = { 86, 108, 109, 85 };
-                    static const uint8_t row_bank[4] = { 2, 3, 3, 2 };
-                    static const uint8_t row_bit[4]  = { 22, 12, 13, 21 };
-                    static const uint8_t col_bit[3]  = { 7, 3, 2 };
+                    const OlympusBoard *bd = s->board;
                     uint32_t col_active_mask = 0;
-                    for (int c = 0; c < 3; c++) {
-                        uint8_t cp = col_bit[c];
-                        bool col_gpio = (((s->chg_pinsel[0] >> (cp * 2)) & 3U) == 0U);
-                        bool col_pull_ie = (((s->chg_pull[0] >> (cp * 4)) & 0x4U) != 0U);
+                    for (int c = 0; c < bd->key_ncols; c++) {
+                        uint8_t cp = bd->key_cols[c];
+                        bool col_gpio = (((s->chg_pinsel[cp / 16] >> ((cp % 16) * 2)) & 3U) == 0U);
+                        bool col_pull_ie = (((s->chg_pull[cp / 8] >> ((cp % 8) * 4)) & 0x4U) != 0U);
                         if (col_gpio && col_pull_ie) {
                             col_active_mask |= (1U << cp);
-                            val |= (1U << cp);  /* Pull-up HIGH when properly muxed */
+                            val |= (1U << cp);
                         } else {
-                            val &= ~(1U << cp); /* Unmuxed / input buffer disabled reads 0 */
+                            val &= ~(1U << cp);
                         }
                     }
-                    for (int r = 0; r < 4; r++) {
-                        uint8_t rp = row_pin[r];
+                    for (int r = 0; r < bd->key_nrows; r++) {
+                        uint8_t rp = bd->key_rows[r];
                         bool row_gpio = (((s->chg_pinsel[rp / 16] >> ((rp % 16) * 2)) & 3U) == 0U);
-                        bool row_out_en = ((s->gio_dir[row_bank[r]] & (1U << row_bit[r])) != 0U);
+                        bool row_out_en = ((s->gio_dir[rp / 32] & (1U << (rp % 32))) != 0U);
                         bool row_low = row_gpio && row_out_en &&
-                                       ((s->gio_out[row_bank[r]] & (1U << row_bit[r])) == 0U);
+                                       ((s->gio_out[rp / 32] & (1U << (rp % 32))) == 0U);
                         if (row_low) {
-                            for (int c = 0; c < 3; c++) {
-                                if ((col_active_mask & (1U << col_bit[c])) &&
-                                    (s->key_mask & (1U << (r * 3 + c)))) {
-                                    val &= ~(1U << col_bit[c]);
+                            for (int c = 0; c < bd->key_ncols; c++) {
+                                if ((col_active_mask & (1U << bd->key_cols[c])) &&
+                                    (s->key_mask & (1U << (r * bd->key_ncols + c)))) {
+                                    val &= ~(1U << bd->key_cols[c]);
                                 }
                             }
                         }
@@ -2564,8 +2584,18 @@ static void dm5_ctl_send(DM5State *s, const char *json_line)
     qemu_chr_fe_write_all(&s->ctl_chr, (const uint8_t *)"\n", 1);
 }
 
-static int dm5_key_name_to_bit(const char *name)
+static int dm5_key_name_to_bit(DM5State *s, const char *name)
 {
+    if (s->board == &olympus_ls100_board) {
+        /* LS-100 button names not in firmware; F1 = inferred row85/col7
+         * (bit 12), BIT0..BIT19 raw matrix positions. */
+        if (g_ascii_strcasecmp(name, "F1") == 0) return 12;
+        if (g_ascii_strncasecmp(name, "BIT", 3) == 0) {
+            int b = atoi(name + 3);
+            return (b >= 0 && b < 20) ? b : -1;
+        }
+        return -1;
+    }
     /* Raw matrix bit override for diagnostics (BIT0..BIT11) */
     if (g_ascii_strncasecmp(name, "BIT", 3) == 0 && name[3] >= '0' && name[3] <= '9') {
         int b = atoi(name + 3);
@@ -2665,7 +2695,7 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
                 n++;
             }
             bool down = (strncmp(dp + 7, "true", 4) == 0);
-            int bit = dm5_key_name_to_bit(kname);
+            int bit = dm5_key_name_to_bit(s, kname);
             if (bit >= 0) {
                 uint32_t mask = 1U << bit;
                 int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -2953,9 +2983,10 @@ static void dm5_reset(void *opaque)
     s->dvm_out_head = s->dvm_out_tail = s->dvm_out_count = 0;
 }
 
-static void olympus_dm5_init(MachineState *machine)
+static void olympus_init(MachineState *machine, const OlympusBoard *board)
 {
     DM5State *s = g_new0(DM5State, 1);
+    s->board = board;
     MemoryRegion *sysmem = get_system_memory();
 
     s->reg_store = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -2963,8 +2994,8 @@ static void olympus_dm5_init(MachineState *machine)
     s->i2c_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->spi_regs = g_hash_table_new(g_direct_hash, g_direct_equal);
     s->dsp_sram = g_malloc0(0x100000U);
-    s->lcd_width = DM5_LCD_WIDTH;
-    s->lcd_height = DM5_LCD_HEIGHT;
+    s->lcd_width = board->lcd_width;
+    s->lcd_height = board->lcd_height;
     s->lcd_bpp = 16;
     s->lcd_fb_addr = 0x33800000U;
     s->audio_sample_rate = 44100;
@@ -3049,7 +3080,7 @@ static void olympus_dm5_init(MachineState *machine)
     }
 
     /* Load unmodified DM-5 firmware binary (-kernel res251.bin) */
-    s->entry_pc = DM5_SDRAM_BASE;
+    s->entry_pc = DM5_SDRAM_BASE + board->entry_offset;
     if (machine->kernel_filename) {
         gsize len = 0;
         gchar *buf = NULL;
@@ -3081,7 +3112,7 @@ static void olympus_dm5_init(MachineState *machine)
                         tok[n++] = *bk++;
                     }
                     tok[n] = '\0';
-                    int bit = dm5_key_name_to_bit(tok);
+                    int bit = dm5_key_name_to_bit(s, tok);
                     if (bit >= 0) {
                         s->boot_key_mask |= (1U << bit);
                     }
@@ -3141,6 +3172,14 @@ static void olympus_dm5_init(MachineState *machine)
     qemu_register_reset(dm5_reset, s);
 }
 
+static void olympus_dm5_init(MachineState *machine)
+{
+    olympus_init(machine, &olympus_dm5_board);
+}
+static void olympus_ls100_init(MachineState *machine)
+{
+    olympus_init(machine, &olympus_ls100_board);
+}
 static void olympus_dm5_machine_init(MachineClass *mc)
 {
     mc->desc = "Olympus DM-5 Voice Recorder (EMMA Mobile 1-D512 / ARM1176JZF-S)";
@@ -3149,5 +3188,14 @@ static void olympus_dm5_machine_init(MachineClass *mc)
     mc->default_ram_size = DM5_SDRAM_SIZE;
     mc->max_cpus = 1;
 }
+static void olympus_ls100_machine_init(MachineClass *mc)
+{
+    mc->desc = "Olympus LS-100 Linear PCM Recorder (EMMA Mobile 1-D512 / ARM1176JZF-S)";
+    mc->init = olympus_ls100_init;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm1176");
+    mc->default_ram_size = DM5_SDRAM_SIZE;
+    mc->max_cpus = 1;
+}
 
 DEFINE_MACHINE("olympus-dm5", olympus_dm5_machine_init)
+DEFINE_MACHINE("olympus-ls100", olympus_ls100_machine_init)

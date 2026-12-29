@@ -8,6 +8,8 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dm5_linux
 import dm5_scsi
 from dm5_update import main
@@ -147,6 +149,11 @@ class FakeSg(dm5_scsi.SgTransport):
             raise dm5_scsi.UpdateError("before E4 03: SCSI handle is no longer available")
 
 
+@unittest.skipUnless(
+    (Path(__file__).resolve().parents[2] / "build/v151/st1/res251.bin").exists()
+    and (Path(__file__).resolve().parents[2] / "build/v130/st1/res251.bin").exists(),
+    "DM-5 v1.51/v1.30 firmware assets not present "
+    "(extract with emulator/tools/extract_firmware.py)")
 class UpdaterTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -522,7 +529,7 @@ class UpdaterTests(unittest.TestCase):
     def test_custom_image_accepted_with_flag(self):
         mount = self.linux.attach("DM5", pid="0241")
         custom = self._make_custom_image(size=0x10000)
-        result = self.update(custom, "--allow-custom-image")
+        result = self.update(custom, "--allow-custom-image", "--device", "dm5")
         self.assertEqual(result[0], 0, result)
         self.assertIn("WARNING: using custom unverified firmware image", result[2])
         self.assertIn("accepted E4 03 for firmware custom", result[1])
@@ -532,16 +539,16 @@ class UpdaterTests(unittest.TestCase):
         self.linux.attach()
         bad_stage1 = self._make_custom_image(stage1_b3=0x00)
         self.assert_failed_before_start(
-            self.update(bad_stage1, "--allow-custom-image"), "ARM Stage-1 branch"
+            self.update(bad_stage1, "--allow-custom-image", "--device", "dm5"), "ARM Stage-1 branch"
         )
         bad_sdram = self._make_custom_image(sdram_vec=b"\x00\x00\x00\x00")
         self.assert_failed_before_start(
-            self.update(bad_sdram, "--allow-custom-image"), "ARM SDRAM reset vector"
+            self.update(bad_sdram, "--allow-custom-image", "--device", "dm5"), "ARM SDRAM reset vector"
         )
         too_small = self.linux.base / "small.bin"
         too_small.write_bytes(b"\x77\x00\x00\xeb" + b"\x00" * 512)
         self.assert_failed_before_start(
-            self.update(too_small, "--allow-custom-image"), "Partition 1 capacity"
+            self.update(too_small, "--allow-custom-image", "--device", "dm5"), "Partition 1 capacity"
         )
 
 

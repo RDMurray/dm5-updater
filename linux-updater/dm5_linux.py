@@ -121,8 +121,10 @@ class Linux:
             if (parent / "bInterfaceClass").is_file():
                 storage = attribute(parent, "bInterfaceClass").lower() == "08"
             if (parent / "idVendor").is_file():
-                if (storage and attribute(parent, "idVendor").lower() == "07b4"
-                        and attribute(parent, "idProduct").lower() in {"0240", "0241"}):
+                # Any Olympus (07b4) mass-storage PID: DM-5 is 0240/0241,
+                # LS-100 PID is not yet known. The E0 0B DeviceID check in
+                # Recorder.identify() is the real device gate.
+                if (storage and attribute(parent, "idVendor").lower() == "07b4"):
                     return parent
                 break
         return None
@@ -203,7 +205,7 @@ class Linux:
                 staged = stream.read(len(firmware.data) + 1)
             if len(staged) != len(firmware.data) or hashlib.sha256(staged).hexdigest() != firmware.digest:
                 raise StagingError("staged firmware size or SHA-256 mismatch")
-            os.replace(temporary, FIRMWARE_NAME, src_dir_fd=directory, dst_dir_fd=directory)
+            os.replace(temporary, getattr(firmware, "filename", FIRMWARE_NAME), src_dir_fd=directory, dst_dir_fd=directory)
             published = True
         finally:
             if not published:

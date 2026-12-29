@@ -6,3 +6,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+# Ghidra reproducible artifacts (project DBs, decompiled output)
+build/ghidra*/
+*.gpr
+*.rep/
+decompiled_*/

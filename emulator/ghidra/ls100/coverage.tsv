@@ -1,0 +1,4 @@
+block	start	end	bytes	functions	decompiled_ok
+main	30000000	30fac40b	16434188	8073	7979
+miniboot	a0000000	a0000fff	4096	17	17
+updater	00400000	-	17559552	3161	3161

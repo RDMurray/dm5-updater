@@ -51,12 +51,17 @@ class TestLS100Boot(unittest.TestCase):
 
     def test_key_input_via_checker_key_state(self):
         """Injected matrix keys must clear the matching active-low bit in
-        the firmware checker's `key state`, and DOWN must beep."""
+        the firmware checker's `key state`, and RIGHT must move the
+        Time & Date wizard field (framebuffer change)."""
         import build_emmc_image as be
         from dm5_protocol import DM5Emulator
         with tempfile.TemporaryDirectory() as td:
             emmc = Path(td) / "emmc.img"
-            be.build_ls100_emmc_image(FW, emmc, user_sectors=65536)
+            omf_dir = next((p for p in (REPO / "build/v130/st2",
+                                        REPO / "build/v151/st2")
+                            if (p / "res250.bin").exists()), None)
+            be.build_ls100_emmc_image(FW, emmc, user_sectors=65536,
+                                      omf_dir=omf_dir)
             emu = DM5Emulator(qmp_port=4744, uart_port=4745, ctl_port=4746)
             emu.launch(fw_path=FW, emmc_path=emmc, machine="olympus-ls100",
                        qemu_bin=QEMU, wait_ready_s=30.0)
@@ -82,10 +87,12 @@ class TestLS100Boot(unittest.TestCase):
                     self.assertTrue(emu.key_event(name, False)["ok"])
                     time.sleep(0.7)
                 self.assertEqual(key_state(), 0xFFFFF)
-                emu.uart.read_all(clear=True)
-                emu.key_tap("DOWN", hold_ms=350)
+                w, h, before, _ = emu.screen_raw()
+                self.assertEqual((w, h), (176, 220))
+                emu.key_tap("RIGHT", hold_ms=350)
                 time.sleep(1.5)
-                self.assertIn("CODEC PLAY", emu.uart.read_all())
+                _, _, after, _ = emu.screen_raw()
+                self.assertNotEqual(before, after)
             finally:
                 emu.close(terminate=True)
 

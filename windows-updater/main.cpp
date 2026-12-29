@@ -117,6 +117,12 @@ struct Firmware {
   const char *digest;
   size_t installer_size;
   const char *installer_digest;
+  // Device profile (DM-5 default; LS-100 added 2026-12-29, untested on
+  // Windows -- see docs). device_id is the E0 0B model ID.
+  int device_id = 21;
+  const char *stage_name = "t2020_firm.bin";
+  size_t part1_max = 137086ULL * 512ULL;
+  bool nested_installer = true;  // LS-100: firmware is BIN/251 directly
 };
 static const Firmware FW[] = {
     {"1.51", 14619660,
@@ -127,14 +133,19 @@ static const Firmware FW[] = {
      "1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9",
      49221632,
      "4104d0e736eab8a80bbe2e3ca867aff9e59de1d7d7b361a7642b182b0cc7cd8c"},
+    {"ls100-1.40", 16438284,
+     "8be8db7e95d83dd65db5b75323a2a1165bfe4de945bfc69aa646fecd1700baa3",
+     17559552,
+     "4f16993cdf6308341e77c362a35b643ca4a479ab36c3ad5018cb2b2ef1c266a3",
+     29, "t4018_firm.bin", 130945ULL * 512ULL, false},
     {"custom", 0, "", 0, ""}};
 static bool is_custom_firmware(const Firmware &f) {
   return string(f.version) == "custom";
 }
-static void validate_custom_firmware(const vector<unsigned char> &b) {
-  if (b.size() <= 0x1004 || b.size() > PART1_MAX_BYTES)
-    throw Error("Custom firmware size must be between 4,101 and 70,188,032 "
-                "bytes (Partition 1 capacity)");
+static void validate_custom_firmware(const vector<unsigned char> &b,
+                                     size_t cap = PART1_MAX_BYTES) {
+  if (b.size() <= 0x1004 || b.size() > cap)
+    throw Error("Custom firmware size exceeds Partition 1 capacity");
   if (b[3] != 0xEB)
     throw Error("Custom firmware failed sanity check: missing ARM Stage-1 "
                 "branch at offset 0x0");
@@ -187,6 +198,12 @@ static vector<unsigned char> extract(const vector<unsigned char> &source,
         "File does not match the selected firmware or its original installer");
   Temp outer, inner;
   writefile(outer.p, source);
+  if (!f.nested_installer) {
+    auto image = resource(outer.p, 251);
+    if (!valid(image, f.size, f.digest))
+      throw Error("Extracted firmware failed SHA-256 verification");
+    return image;
+  }
   auto stage = resource(outer.p, 148);
   writefile(inner.p, stage);
   auto image = resource(inner.p, 251);
@@ -303,6 +320,7 @@ struct Volume {
   long long start;
   DWORD block;
   string firmware_version;
+  int device_id = 21;
 };
 static wstring upper(wstring s) {
   transform(s.begin(), s.end(), s.begin(),
@@ -354,8 +372,9 @@ static vector<RecorderDisk> recorder_disks() {
       wchar_t id[1024];
       if (CM_Get_Device_IDW(node, id, 1024, 0) == CR_SUCCESS) {
         wstring u = upper(id);
-        if (u.find(L"USB\\VID_07B4&PID_0240") != wstring::npos ||
-            u.find(L"USB\\VID_07B4&PID_0241") != wstring::npos) {
+        // Any Olympus VID; DM-5 PIDs 0240/0241, LS-100 PID unknown.
+        // E0 0B DeviceID in identify() is the real gate.
+        if (u.find(L"USB\\VID_07B4&") != wstring::npos) {
           disks.push_back({dn.DeviceNumber, u, upper(instance)});
           break;
         }
@@ -493,13 +512,15 @@ static Handle diskhandle(DWORD d) {
   check(h.ok(), "Cannot open recorder disk (administrator access required)");
   return h;
 }
-static void identify(HANDLE h) {
+static int identify(HANDLE h) {
   auto a = good(h, {0x12, 0, 0, 0, 0xff, 0}, 256, 15);
   if (string(a.data.begin() + 8, a.data.begin() + 15) != "OLYMPUS")
     throw Error("Unexpected SCSI vendor");
   auto b = good(h, {0xe0, 0x0b, 0, 4, 0, 0}, 256, 4);
-  if (b.data[0] || b.data[1] || b.data[2] || b.data[3] != 0x15)
-    throw Error("Device is not a DM-5");
+  int id = (b.data[0] << 24) | (b.data[1] << 16) | (b.data[2] << 8) | b.data[3];
+  if (id != 21 && id != 29)
+    throw Error("Device is not a DM-5 or LS-100");
+  return id;
 }
 static string parse_firmware_version(const vector<unsigned char> &data) {
   const string text(data.begin(), data.end());
@@ -533,7 +554,7 @@ static vector<Volume> discover(bool read_version = false) {
   for (auto &v : all)
     try {
       auto h = diskhandle(v.disk);
-      identify(h);
+      v.device_id = identify(h);
       if (read_version) {
         try {
           v.firmware_version = recorder_version(h);
@@ -592,7 +613,8 @@ static void status(const wstring &s) {
   if (window)
     PostMessageW(window, WM_STATUS, 0, (LPARAM) new wstring(s));
 }
-static void stage(const Volume &v, const vector<unsigned char> &b) {
+static void stage(const Volume &v, const vector<unsigned char> &b,
+                  const char *stage_name = "t2020_firm.bin") {
   wstring a = v.root + L"System", d = a + L"\\Update";
   if (!CreateDirectoryW(a.c_str(), nullptr) &&
       GetLastError() != ERROR_ALREADY_EXISTS)
@@ -605,7 +627,7 @@ static void stage(const Volume &v, const vector<unsigned char> &b) {
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
       throw Error("Recorder update directory is invalid or a reparse point");
   }
-  wstring tmp = d + L"\\dm5-updater.tmp", dest = d + L"\\t2020_firm.bin";
+  wstring tmp = d + L"\\dm5-updater.tmp", dest = d + L"\\" + widen(stage_name);
   writefile(tmp, b);
   if (sha256(readfile(tmp)) != sha256(b)) {
     DeleteFileW(tmp.c_str());
@@ -682,7 +704,9 @@ static string update(Volume v, Firmware f, wstring source) {
     throw Error(
         "Selected recorder changed or disappeared. Refresh and try again.");
   auto h = diskhandle(v.disk);
-  identify(h);
+  int recorder_id = identify(h);
+  if (!is_custom_firmware(f) && recorder_id != f.device_id)
+    throw Error("Firmware/recorder device mismatch; refusing to stage");
   wstring disk_instance;
   for (const auto &disk : recorder_disks())
     if (disk.number == v.disk && disk.usb == v.usb)
@@ -696,7 +720,9 @@ static string update(Volume v, Firmware f, wstring source) {
   if (pre.data[2] == 3)
     good(h, {0xe2, 2, 0, 0, 0, 0}, 0);
   status(L"Copying and verifying firmware on the recorder...");
-  stage(v, image);
+  stage(v, image, is_custom_firmware(f)
+                       ? (recorder_id == 29 ? "t4018_firm.bin" : "t2020_firm.bin")
+                       : f.stage_name);
   auto c = readcdb(v);
   auto base = scsi(h, c, v.block);
   if (invalid_field(base)) {
@@ -1073,8 +1099,9 @@ static CliOptions parse_cli_args(const vector<wstring> &args) {
     throw Error("Specify --probe, --update, or --help");
   if (opt.command == "update") {
     if (!opt.version.empty() && opt.version != "1.51" &&
-        opt.version != "1.30" && opt.version != "custom")
-      throw Error("Unsupported --version (expected 1.51, 1.30, or custom)");
+        opt.version != "1.30" && opt.version != "ls100-1.40" &&
+        opt.version != "custom")
+      throw Error("Unsupported --version (expected 1.51, 1.30, ls100-1.40, or custom)");
     if (opt.version == "custom" && !opt.allow_custom)
       throw Error("Flashing a custom image requires --allow-custom-image");
     if (opt.allow_custom && opt.firmware_path.empty())
@@ -1087,17 +1114,19 @@ static const Firmware &resolve_cli_firmware(const CliOptions &opt) {
     return FW[0];
   if (opt.version == "1.30")
     return FW[1];
-  if (opt.version == "custom")
+  if (opt.version == "ls100-1.40")
     return FW[2];
+  if (opt.version == "custom")
+    return FW[3];
   if (!opt.firmware_path.empty()) {
     auto raw = readfile(opt.firmware_path, PART1_MAX_BYTES);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
       if (valid(raw, FW[i].size, FW[i].digest) ||
           valid(raw, FW[i].installer_size, FW[i].installer_digest))
         return FW[i];
     }
     if (opt.allow_custom)
-      return FW[2];
+      return FW[3];
     throw Error("Firmware size or SHA-256 does not match stock 1.51 or 1.30 "
                 "(pass --allow-custom-image for custom/dual-boot images)");
   }

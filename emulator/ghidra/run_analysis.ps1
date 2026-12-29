@@ -2,12 +2,15 @@ param(
     [string]$GhidraDir = "C:\Users\robbie\src\s670\tools\ghidra_12.2_PUBLIC",
     [string]$JavaHome = "C:\Users\robbie\src\s670\tools\jdk-25.0.5+8",
     [string]$ScriptName = "AnalyzeDM5Peripherals.java",
+    [string]$SrcProjDir = "",
     [string]$OutDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$SrcProjDir = Join-Path $RepoRoot "agent-trees\run-DM5-V151\ghidra_proj"
+if (-not $SrcProjDir) {
+    $SrcProjDir = Join-Path $RepoRoot "build\ghidra_src"
+}
 $WorkProjDir = Join-Path $RepoRoot "build\ghidra_work"
 $ScriptDir = Join-Path $PSScriptRoot "scripts"
 if (-not $OutDir) {

@@ -594,7 +594,7 @@ def build_dualboot_firmware(
 
 def main(argv: Optional[List[str]] = None) -> int:
     repo = Path(__file__).resolve().parents[2]
-    default_fw = repo / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+    default_fw = repo / "build/v151/st1/res251.bin"
     default_out = repo / "build/t2020_firm_dualboot.bin"
 
     ap = argparse.ArgumentParser(description="Build dual-boot Olympus DM-5 firmware image (t2020_firm.bin)")

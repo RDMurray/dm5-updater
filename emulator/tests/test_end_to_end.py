@@ -36,7 +36,7 @@ sys.path.insert(0, str(REPO_ROOT / "emulator" / "ui"))
 import dm5_ui  # noqa: E402
 from win_audio import WinMMPlayer  # noqa: E402
 
-FW_V151 = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+FW_V151 = REPO_ROOT / "build/v151/st1/res251.bin"
 EMMC_V151 = REPO_ROOT / "build/emmc_v151.img"
 DM5CTL = REPO_ROOT / "emulator/control/dm5ctl.py"
 

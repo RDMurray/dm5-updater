@@ -31,8 +31,8 @@ import build_mod_image as mod_builder  # noqa: E402
 import build_sd_image as sd_builder  # noqa: E402
 from dm5_protocol import DM5Emulator  # noqa: E402
 
-FW_V151 = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
-ST2_DIR = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted"
+FW_V151 = REPO_ROOT / "build/v151/st1/res251.bin"
+ST2_DIR = REPO_ROOT / "build/v151/st2"
 
 
 def _paced_shell(emu: DM5Emulator, cmd: str, wait_s: float = 1.0) -> str:

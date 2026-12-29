@@ -35,8 +35,8 @@ import build_dualboot_image as db  # noqa: E402
 import build_emmc_image as emmc_builder  # noqa: E402
 from dm5_protocol import DM5Emulator  # noqa: E402
 
-FW_V151 = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
-ST2_DIR = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted"
+FW_V151 = REPO_ROOT / "build/v151/st1/res251.bin"
+ST2_DIR = REPO_ROOT / "build/v151/st2"
 
 
 def _parse_xp_bytes(dump: str) -> bytes:

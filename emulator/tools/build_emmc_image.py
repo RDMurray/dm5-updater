@@ -528,8 +528,8 @@ def build_emmc_image(
 
 def main(argv: Optional[List[str]] = None) -> int:
     repo = Path(__file__).resolve().parents[2]
-    default_fw = repo / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
-    default_st2 = repo / "agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted"
+    default_fw = repo / "build/v151/st1/res251.bin"
+    default_st2 = repo / "build/v151/st2"
     default_out = repo / "build/emmc_v151.img"
 
     ap = argparse.ArgumentParser(description="Build virtual eMMC disk image for Olympus DM-5 emulator")

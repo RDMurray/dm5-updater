@@ -41,7 +41,7 @@ from dm5_protocol import (  # noqa: E402
 
 
 def _default_fw() -> Path:
-    return REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+    return REPO_ROOT / "build/v151/st1/res251.bin"
 
 
 def _default_emmc() -> Path:

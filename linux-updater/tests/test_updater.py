@@ -13,8 +13,8 @@ import dm5_scsi
 from dm5_update import main
 
 WORKSPACE = Path(__file__).resolve().parents[2]
-IMAGE_130 = WORKSPACE / "agent-trees/run-DM5-A/extracted/st1_firmware.bin"
-IMAGE_151 = WORKSPACE / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+IMAGE_130 = WORKSPACE / "build/v130/st1/res251.bin"
+IMAGE_151 = WORKSPACE / "build/v151/st1/res251.bin"
 
 IDENTITY = ["12 00 00 00 ff 00", "e0 0b 00 04 00 00"]
 PREFLIGHT = ["e0 02 00 12 00 00", "e0 00 00 08 00 00", "e0 01 08 00 00 00"]

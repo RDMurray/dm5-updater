@@ -17,7 +17,7 @@ sys.path.insert(0, str(REPO_ROOT / "emulator" / "tools"))
 import build_dualboot_image as db  # noqa: E402
 import build_mod_image as mod_builder  # noqa: E402
 
-FW_V151 = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+FW_V151 = REPO_ROOT / "build/v151/st1/res251.bin"
 
 
 class TestFolderModeBuild(unittest.TestCase):

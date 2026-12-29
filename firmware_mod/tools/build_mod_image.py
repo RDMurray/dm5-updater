@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "emulator" / "tools"))
 
 import build_dualboot_image as db  # noqa: E402
+import extract_firmware as fw_ext  # noqa: E402
 
 SDRAM_BASE = 0x30000000
 OVERLAY_BASE = 0x33600000
@@ -462,12 +463,18 @@ def build_mod_firmware(
 
 
 def main() -> int:
-    default_fw = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
+    default_fw = fw_ext.DEFAULT_FW_V151
     default_out = REPO_ROOT / "build/t2020_firm_folder_mode.bin"
     default_build = REPO_ROOT / "build/folder_mode"
 
     ap = argparse.ArgumentParser(description="Build Olympus DM-5 Folder Mode dual-boot firmware")
-    ap.add_argument("--stock-fw", type=Path, default=default_fw)
+    ap.add_argument("--stock-fw", type=Path, default=default_fw, help="Path to extracted stock v1.51 res251.bin")
+    ap.add_argument(
+        "--installer",
+        type=Path,
+        default=None,
+        help="Optional DM4_5_FWUPDATE_V151.exe (extracts & SHA-256 verifies res251.bin automatically)",
+    )
     ap.add_argument("-o", "--output", type=Path, default=default_out)
     ap.add_argument("--build-dir", type=Path, default=default_build)
     ap.add_argument("--trigger-key", default="F1")
@@ -475,8 +482,13 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
+    stock_fw = args.stock_fw
+    if args.installer is not None:
+        extracted = fw_ext.extract_installer(args.installer, args.build_dir / "extracted", with_st2=False)
+        stock_fw = Path(extracted["fw_path"])
+
     info = build_mod_firmware(
-        args.stock_fw,
+        stock_fw,
         args.output,
         args.build_dir,
         trigger_key=args.trigger_key,

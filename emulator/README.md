@@ -21,11 +21,14 @@ See [`docs/dm5-hardware-spec.md`](docs/dm5-hardware-spec.md) for the full Ghidra
 
 ## Quick Start
 
-### 1. Build the Virtual eMMC Disk Image
+### 1. Extract Stock Firmware & Build the Virtual eMMC Disk Image
 ```powershell
+# Extract res251.bin and st2 assets from the official DM4_5_FWUPDATE_V151.exe installer
+python emulator/tools/extract_firmware.py path\to\DM4_5_FWUPDATE_V151.exe -o build/v151
+
 python emulator/tools/build_emmc_image.py `
-  --fw agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin `
-  --st2-dir agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted `
+  --fw build/v151/st1/res251.bin `
+  --st2-dir build/v151/st2 `
   --region us --model DM-5 `
   -o build/emmc_v151.img
 ```

@@ -11,7 +11,7 @@ sudo ./linux-updater/dm5-update probe
 sudo ./linux-updater/dm5-update probe --mount "/run/media/$USER/DM-5"
 
 sudo ./linux-updater/dm5-update update --firmware \
-  agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin \
+  build/v151/st1/res251.bin \
   --mount "/run/media/$USER/DM-5"
 ```
 
@@ -21,8 +21,8 @@ The CLI infers the installer version from the image length and SHA-256.
 
 | Installer | Extracted firmware | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
-| 1.30 | [st1_firmware.bin](../agent-trees/run-DM5-A/extracted/st1_firmware.bin) | 14,242,828 | `1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9` |
-| 1.51 | [res251.bin](../agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin) | 14,619,660 | `d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b` |
+| 1.30 | `build/v130/st1/res251.bin` | 14,242,828 | `1a47a53e0913efe23b78a89a48d5458b2b98b2b1455f266c55449b5c786410e9` |
+| 1.51 | `build/v151/st1/res251.bin` | 14,619,660 | `d61c30b2bd1973f9ae43f72286cad16d26bb79fbfaa09bf3d64e9306ebcd640b` |
 
 To flash a custom or dual-boot image (such as `build/t2020_firm_dualboot.bin`), pass `--allow-custom-image`. Stock SHA-256 verification remains enforced by default; `--allow-custom-image` logs a warning and still verifies that the image fits within eMMC Partition 1 (`<= 70,188,032` bytes / `137,086` sectors) and contains a valid ARM Stage-1 branch at offset `0x0` and ARM SDRAM reset vector (`0xE59FF018`) at offset `0x1000`:
 
@@ -77,7 +77,7 @@ Addresses below are virtual addresses in the extracted PE32 binaries. The comman
 - The approved trace adds the three preflight queries and the conditional call missing from the earlier reports. Windows swaps the first two bytes of the `E0 01` response. The third byte used for the branch is unchanged.
 - The 1.51 worker at `0x414690` calls the DM-5 two-volume path at `0x41487b` with the zero selector established by the constructor. That path retains the 1.30 two-second waits. The five-second waits at `0x411d6c` and `0x411d90` belong to the other 1.51 path at `0x411800`. The 1.51 disk extents helper at `0x410b90` supplies the starting-offset value.
 
-[1.30 Windows updater](../agent-trees/run-DM5-A/extracted/st1Updata.exe) · [1.51 Windows updater](../agent-trees/run-DM5-F/downloads/v151_extracted/res148.bin)
+Extract `res251.bin` from the official Windows updater EXE using `python emulator/tools/extract_firmware.py <installer.exe> -o build/v151`.
 
 ## Verification
 

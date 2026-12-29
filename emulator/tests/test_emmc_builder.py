@@ -75,8 +75,8 @@ def _read_fat32_dir(img: bytes, part_lba: int, cluster: int) -> dict:
 
 class TestEmmcBuilder(unittest.TestCase):
     def test_build_and_verify_v151_image(self):
-        fw = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st1_extracted/res251.bin"
-        st2 = REPO_ROOT / "agent-trees/run-DM5-F/downloads/v151_extracted/st2_extracted"
+        fw = REPO_ROOT / "build/v151/st1/res251.bin"
+        st2 = REPO_ROOT / "build/v151/st2"
         if not fw.exists() or not st2.exists():
             self.skipTest("v1.51 firmware/st2 assets not present")
 

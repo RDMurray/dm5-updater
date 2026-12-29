@@ -133,3 +133,10 @@ qemu-system-arm -M olympus-ls100 -kernel build/ls100/st1/t4018_firm.bin \
   -drive file=build/emmc_ls100.img,if=none,id=emmc,format=raw \
   -append boot=sram -display none -serial stdio -serial null
 ```
+
+Bus debugging: `-append trace=bus` logs one stderr line per I2C segment
+and SPI TX word (codec/SBPRC/RTC inventory; logging only). LS-100 bus
+map as traced: ADAU1761 I2C0 slave 0x38 (16-bit subaddress, write-only
+in firmware), audio-path slave 0x09 I2C0, Ricoh R2023 RTC I2C1 slave
+0x32, SBPRC SPI0, LCD SPI1. DM-5 differs: codec 0x1B I2C0, SBPRC SPI1,
+LCD SPI0, same RTC slave.

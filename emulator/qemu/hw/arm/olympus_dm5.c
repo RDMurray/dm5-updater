@@ -87,8 +87,17 @@ typedef struct DM5MmioEvent {
 
 /* Board config: EMMA Mobile-1 D512 SoC is shared; these are the
  * board-level deltas. LS-100: entry +0xCC, 5x4 key matrix (rows
- * 86,108,109,85,111 x cols 7,3,2,8; REPORT-LS100-B), LCD resolution
- * unknown (240x320 placeholder, RGB666 on hardware). */
+ * 86,108,109,85,111 x cols 7,3,2,8; REPORT-LS100-B), LCD 176x220
+ * (pinned LS100-UI: LCDC timing struct at firmware 0x30099a7a has
+ * H total/active 194/176, V total/active 238/220; IMC layer stride
+ * 352 B = 176 RGB565 px, size reg 0x00dc00b0; panel interface
+ * RGB666, UI layer RGB565). DM-5 stays 240x320.
+ * dsp_desc_base: idsp driver channel descriptor array in firmware BSS
+ * (3 channels, stride 0x68; +4 tx hdr ptr, +8 rx hdr ptr, +0x14 tx
+ * data ptrs, +0x3c rx data ptrs). Firmware-version-specific:
+ * DM-5 v1.51 = 0x31796ff0, LS-100 v1.40 = 0x3188b970 (literal at
+ * 0x30167758, next to the 0xC002003C IPC literal at 0x3016775c;
+ * channel init FUN_30167e9e, tx trigger FUN_301674d4). */
 typedef struct OlympusBoard {
     const char *name;
     uint32_t entry_offset;
@@ -97,14 +106,17 @@ typedef struct OlympusBoard {
     int key_nrows;
     uint8_t key_cols[4];
     int key_ncols;
+    uint32_t dsp_desc_base;
 } OlympusBoard;
 static const OlympusBoard olympus_dm5_board = {
     "olympus-dm5", 0, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
     { 86, 108, 109, 85, 0 }, 4, { 7, 3, 2, 0 }, 3,
+    0x31796ff0U,
 };
 static const OlympusBoard olympus_ls100_board = {
-    "olympus-ls100", 0xCC, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
+    "olympus-ls100", 0xCC, 176, 220,
     { 86, 108, 109, 85, 111 }, 5, { 7, 3, 2, 8 }, 4,
+    0x3188b970U,
 };
 
 typedef struct DM5State {
@@ -179,7 +191,7 @@ typedef struct DM5State {
     uint32_t led_state;      /* bit0=REC, bit1=PLAY, bit2=BACKLIGHT */
     uint32_t backlight_pwm;
 
-    /* LCDC / Framebuffer (240x320) */
+    /* LCDC / Framebuffer (board geometry: DM-5 240x320, LS-100 176x220) */
     uint32_t lcd_fb_addr;
     uint32_t lcd_width;
     uint32_t lcd_height;
@@ -304,9 +316,19 @@ typedef struct DM5State {
     bool i2c_have_reg[2];
     uint8_t i2c_slave[2];
     uint8_t i2c_reg[2];
+    uint16_t i2c_reg16[2];   /* ADAU1761 16-bit subaddress pointer */
+    uint8_t i2c_sub_bytes[2]; /* subaddress bytes seen this write segment */
     uint8_t i2c_rx[2];
     uint32_t i2c_ctrl[2];
-    GHashTable *i2c_regs; /* key=(ch<<16)|(slave<<8)|reg -> byte */
+    GHashTable *i2c_regs; /* key=(ch<<24)|(slave<<16)|reg -> byte (reg 8 or 16 bit) */
+
+    /* LS-100 Ricoh R2023 RTC (I2C1 slave 0x32): ticking BCD clock.
+     * rtc_base_host = Unix time at rtc_base_virt_ns (virtual clock). */
+    int64_t rtc_base_host;
+    int64_t rtc_base_virt_ns;
+    uint8_t rtc_regs[16]; /* non-time regs 7..15 (osc adj, alarms, ctrl) */
+    uint8_t rtc_stage[7]; /* staged time registers (see dm5_r2023_write) */
+    uint8_t rtc_stage_mask; /* bit per staged reg 0..6 */
 
     /* SPI0 (0xC0120000), SPI1 (0xC0130000), SPI2 (0x40130000) + virtual sbprc regs */
     uint32_t spi_tx[3];
@@ -318,6 +340,17 @@ typedef struct DM5State {
     bool boot_sram;
     bool trace_mmio;
     bool trace_mmio_stderr;
+    bool trace_bus; /* -append trace=bus: compact I2C/SPI transaction log */
+
+    /* Bus-trace segment accumulation (per I2C channel) */
+    bool bus_i2c_active[2];
+    bool bus_i2c_read[2];
+    uint8_t bus_i2c_slave[2];
+    uint32_t bus_i2c_pc[2];
+    uint8_t bus_i2c_data[2][24];
+    int bus_i2c_len[2];   /* bytes stored in bus_i2c_data */
+    int bus_i2c_total[2]; /* total bytes in segment */
+    uint32_t bus_i2c_hash[2];
 
     /* MMIO Trace ring buffer + first-seen unique boot log */
     DM5MmioEvent mmio_log[DM5_MMIO_LOG_CAP];
@@ -365,6 +398,56 @@ static void dm5_log_mmio(DM5State *s, uint32_t addr, uint32_t val,
                 (unsigned long long)s->mmio_log[idx].seq,
                 is_write ? "W" : "R", size * 8, addr, val, pc);
     }
+}
+
+/* -------------------- Bus transaction trace (-append trace=bus) --------------------
+ * Logging only; no behavioural effect. One line per I2C segment (flushed at
+ * STOP or repeated START) and per SPI TX word, to stderr:
+ *   [BUS] I2C0 W slave=0x38 len=3 data=40 00 01 pc=0x30040xxx
+ *   [BUS] I2C1 R slave=0x32 len=1 data=00 pc=0x3006xxxx
+ *   [BUS] SPI0 tx=0x1234 reg=0x09 W data=0x34 rx=0x34 pc=0x30068xxx
+ * Segments longer than 24 bytes print the first 24 plus total length and an
+ * FNV-1a hash of the whole segment (SigmaDSP bulk loads). */
+
+static void dm5_bus_i2c_flush(DM5State *s, int ch)
+{
+    if (!s->trace_bus || !s->bus_i2c_active[ch]) {
+        return;
+    }
+    fprintf(stderr, "[BUS] I2C%d %c slave=0x%02x len=%d data=",
+            ch, s->bus_i2c_read[ch] ? 'R' : 'W',
+            s->bus_i2c_slave[ch], s->bus_i2c_total[ch]);
+    for (int i = 0; i < s->bus_i2c_len[ch]; i++) {
+        fprintf(stderr, "%s%02x", i ? " " : "", s->bus_i2c_data[ch][i]);
+    }
+    if (s->bus_i2c_total[ch] > s->bus_i2c_len[ch]) {
+        fprintf(stderr, " ... hash=%08x", s->bus_i2c_hash[ch]);
+    }
+    fprintf(stderr, " pc=0x%08x\n", s->bus_i2c_pc[ch]);
+    s->bus_i2c_active[ch] = false;
+}
+
+static void dm5_bus_i2c_byte(DM5State *s, int ch, uint8_t b)
+{
+    if (!s->trace_bus || !s->bus_i2c_active[ch]) {
+        return;
+    }
+    if (s->bus_i2c_len[ch] < 24) {
+        s->bus_i2c_data[ch][s->bus_i2c_len[ch]++] = b;
+    }
+    s->bus_i2c_total[ch]++;
+    s->bus_i2c_hash[ch] = (s->bus_i2c_hash[ch] ^ b) * 16777619U;
+}
+
+static void dm5_bus_spi_log(DM5State *s, int ch, uint32_t tx, uint32_t rx)
+{
+    if (!s->trace_bus) {
+        return;
+    }
+    fprintf(stderr, "[BUS] SPI%d tx=0x%04x reg=0x%02x %c data=0x%02x rx=0x%02x pc=0x%08x\n",
+            ch, tx & 0xFFFFU, (tx >> 9) & 0x7FU,
+            (tx & 0x100U) ? 'R' : 'W', tx & 0xFFU, rx & 0xFFU,
+            dm5_get_pc(s));
 }
 
 /* -------------------- AINT (0xC0020000) -------------------- */
@@ -660,7 +743,7 @@ static void dm5_dsp_dvm_process(DM5State *s, int ch)
 
 static void dm5_dsp_handle_tx(DM5State *s, int ch)
 {
-    uint32_t desc_base = 0x31796ff0U + (uint32_t)ch * 0x68U;
+    uint32_t desc_base = s->board->dsp_desc_base + (uint32_t)ch * 0x68U;
     uint32_t tx_hdr_ptr = 0;
     uint32_t tx_data_ptr = 0;
     address_space_read(&address_space_memory, desc_base + 4U,
@@ -1033,12 +1116,13 @@ static void dm5_dsp_boot_cb(void *opaque)
             return;
         }
         /*
-         * Read ch0 DSP->ARM shared header pointer from *(uint32_t *)0x31796ff8
-         * (initialized by idsp driver FUN_301c55e2) and deliver boot-ready message
+         * Read ch0 DSP->ARM shared header pointer from
+         * *(uint32_t *)(dsp_desc_base + 8) (initialized by the idsp
+         * driver channel init) and deliver boot-ready message
          * 0x00FF4000 (len=0) expected 3x by FUN_301d2374 (states 0x3e5..0x3e7).
          */
         uint32_t hdr_addr = 0;
-        address_space_read(&address_space_memory, 0x31796ff8U,
+        address_space_read(&address_space_memory, s->board->dsp_desc_base + 8U,
                            MEMTXATTRS_UNSPECIFIED, &hdr_addr, 4);
         hdr_addr = le32_to_cpu(hdr_addr);
         if (hdr_addr >= DM5_SDRAM_BASE && hdr_addr + 8 <= DM5_SDRAM_BASE + DM5_SDRAM_SIZE) {
@@ -1065,7 +1149,7 @@ static void dm5_dsp_boot_cb(void *opaque)
         if (s->dsp_rx_busy[ch]) {
             break;
         }
-        uint32_t desc_base = 0x31796ff0U + (uint32_t)ch * 0x68U;
+        uint32_t desc_base = s->board->dsp_desc_base + (uint32_t)ch * 0x68U;
         uint32_t rx_hdr_ptr = 0;
         uint32_t rx_data_ptr = 0;
         address_space_read(&address_space_memory, desc_base + 8U,
@@ -1363,14 +1447,63 @@ static void dm5_apb_write(void *opaque, hwaddr offset, uint64_t value, unsigned 
             if (is_read) {
                 uint32_t rv = GPOINTER_TO_UINT(g_hash_table_lookup(s->spi_regs, GUINT_TO_POINTER(key)));
                 if (ch == 0 && reg_addr == 4U) {
-                    /* sbprc reg 4 bit 0 is live active-low microSD Card Detect (0=inserted, 1=absent) */
+                    /* sbprc reg 4 bit 0 is live active-low microSD Card
+                     * Detect (0=inserted, 1=absent). Traced on LS-100
+                     * too: reg 3/4 read pairs at boot, reg4=1 with no
+                     * SD drive and UART "CARD OUT". (DM-5 sbprc is on
+                     * SPI1, so this ch0 path is LS-100-only in practice.) */
                     rv = (rv & ~1U) | (s->sdhi[0].present ? 0U : 1U);
+                }
+                if (ch == 0 && s->board == &olympus_ls100_board) {
+                    /* LS-100 SBPRC status/ADC defaults:
+                     *  reg 0x01 bit0: firmware only ever waits for this
+                     *    bit to become 1 (power-off/suspend poll loops
+                     *    FUN_30068e9c/FUN_30069276) and never writes
+                     *    reg 1; returning 0 hangs power-off forever.
+                     *    Other bits (VBUS/DCIN/card/hold inputs, exact
+                     *    mapping unknown) read 0 = not asserted.
+                     *  reg 0x62: second ADC channel, 5-sample averaged
+                     *    in FUN_30073746; <0x5e critical, >=0x76 full.
+                     *    0x70 = healthy charge (inference). Not read at
+                     *    boot (bus-traced).
+                     *  reg 0x55: main battery ADC, 5-sample averaged in
+                     *    FUN_3002fa02 (ADC ctrl reg 0x52 |= 1 first);
+                     *    average <0x5a runs the power-off sequence
+                     *    FUN_3002f8f0, <0x86 enters the "Battery low"
+                     *    state (ClrActiveLCD, display sleep, keys
+                     *    ignored). 0xA0 = healthy charge (inference;
+                     *    0x80 was measured to trigger Battery low,
+                     *    0x90/0xFF rest at the Time & Date wizard). */
+                    if (reg_addr == 0x01U) {
+                        rv |= 0x01U;
+                    } else if (reg_addr == 0x62U) {
+                        rv = 0x70U;
+                    } else if (reg_addr == 0x55U) {
+                        /* Firmware writes 0xFF here before reading
+                         * (traced); that is a convert/start strobe, not
+                         * data, so reads return the ADC value, not the
+                         * stored write. */
+                        rv = 0xA0U;
+                    }
                 }
                 s->spi_rx[ch] = rv;
             } else {
                 g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER(key), GUINT_TO_POINTER(val & 0xFFU));
                 s->spi_rx[ch] = val & 0xFFU;
             }
+            if (ch == 0 && !is_read && reg_addr == 0x49U &&
+                s->board == &olympus_ls100_board) {
+                /* SBPRC backlight PWM duty (traced fade-in ramp
+                 * 0x00 -> 0xAC in +8 steps with regs 0x46=3, 0x47=1,
+                 * 0x4C=0x5F; inference). Expose to the UI LED state. */
+                s->backlight_pwm = val & 0xFFU;
+                if (s->backlight_pwm > 0) {
+                    s->led_state |= 0x4;
+                } else {
+                    s->led_state &= ~0x4U;
+                }
+            }
+            dm5_bus_spi_log(s, ch, val, s->spi_rx[ch]);
         }
     } else if (addr == 0xC0110000U && val == 0U) {
         /* SMU DSP reset deasserted (FUN_301c5ab6(0)): deliver 3 boot-ready IPC phases */
@@ -2218,6 +2351,186 @@ static void dm5_dmac_write(DM5State *s, uint32_t addr, uint32_t val)
     g_hash_table_insert(s->reg_store, GUINT_TO_POINTER(addr), GUINT_TO_POINTER(val));
 }
 
+/* -------------------- LS-100 I2C slave models --------------------
+ * Evidence (LS-100 Ver.1.40 binary, REPORT-LS100-CODEC):
+ *  - ADAU1761 codec: I2C0 slave 0x38, 16-bit register subaddress
+ *    (codec wrapper FUN_3004087e; set_clk* writes 0x4000 / 0x4002 PLL
+ *    6-byte / 0x4015 / 0x4017 / 0x40EB / 0x40F8 with a fixed delay,
+ *    no lock polling; the codec is never read by the firmware).
+ *  - Ricoh R2023 RTC: I2C1 slave 0x32, second byte is a 4-bit register
+ *    pointer in the high nibble (FUN_3006a21e), auto-increment, wrap
+ *    0xF -> 0. Regs 0..6 = sec/min/hour/dow/dom/month/year BCD.
+ *  - Slave 0x09 on I2C0 (audio-path enable bits, reg 0x11 RMW) is a
+ *    plain 8-bit register device; the generic store models it.
+ * DM-5 board behaviour is unchanged: both models are LS-100-gated. */
+
+static bool dm5_i2c_is_adau1761(DM5State *s, int ch)
+{
+    return s->board == &olympus_ls100_board && ch == 0 &&
+           s->i2c_slave[ch] == 0x38;
+}
+
+static bool dm5_i2c_is_r2023(DM5State *s, int ch)
+{
+    return s->board == &olympus_ls100_board && ch == 1 &&
+           s->i2c_slave[ch] == 0x32;
+}
+
+static uint32_t dm5_i2c_key(int ch, uint8_t slave, uint32_t reg)
+{
+    return ((uint32_t)ch << 24) | ((uint32_t)slave << 16) | reg;
+}
+
+static uint8_t dm5_bcd(int v)
+{
+    return (uint8_t)(((v / 10) << 4) | (v % 10));
+}
+
+static int dm5_unbcd(uint8_t v)
+{
+    return ((v >> 4) & 0xF) * 10 + (v & 0xF);
+}
+
+static void dm5_r2023_now(DM5State *s, struct tm *tm)
+{
+    int64_t elapsed = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                       s->rtc_base_virt_ns) / 1000000000LL;
+    time_t t = (time_t)(s->rtc_base_host + elapsed);
+    localtime_r(&t, tm);
+}
+
+static uint8_t dm5_r2023_read(DM5State *s, int reg)
+{
+    struct tm tm;
+    if (reg == 15) {
+        /* Status reg bit1: oscillation/validity flag. FUN_3006a5da
+         * tests (reg15 & 2) != 0 for "time valid". The emulated
+         * oscillator is always running. (The firmware's 2012-01-01
+         * RTC re-init write sequence at boot runs regardless of the
+         * seeded date -- tested 2012/2019/2026 -- so it is not a
+         * validity rejection.) */
+        return s->rtc_regs[reg] | 0x02U;
+    }
+    if (reg >= 7) {
+        return s->rtc_regs[reg];
+    }
+    if (s->rtc_stage_mask & (1U << reg)) {
+        return s->rtc_stage[reg];
+    }
+    dm5_r2023_now(s, &tm);
+    switch (reg) {
+    case 0: return dm5_bcd(tm.tm_sec);
+    case 1: return dm5_bcd(tm.tm_min);
+    case 2: return dm5_bcd(tm.tm_hour);
+    case 3: return (uint8_t)(tm.tm_wday & 7);
+    case 4: return dm5_bcd(tm.tm_mday);
+    case 5: return dm5_bcd(tm.tm_mon + 1);
+    default: return dm5_bcd((tm.tm_year + 1900) % 100);
+    }
+}
+
+/* Time fields are staged in a register file, like the real chip:
+ * writes land in rtc_stage and are only converted to the ticking
+ * clock once they form a valid date. Converting per byte lets
+ * mktime normalise an intermediate date (writing May 31 from
+ * April 15 passes through April 31 -> May 1, losing the day;
+ * Feb 29 from a non-leap year similarly), and the firmware writes
+ * one register per I2C segment, so staging must persist across
+ * segments, not just within one. While the staged date is invalid
+ * reads return the staged registers, as the chip would. Untouched
+ * fields keep their current values, so partial writes preserve
+ * the rest of the clock. */
+static bool dm5_r2023_stage_valid(DM5State *s, struct tm *tm)
+{
+    static const int days_in_month[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+    int year = tm->tm_year + 1900;
+    int dim;
+    if (tm->tm_mon < 0 || tm->tm_mon > 11) {
+        return false; /* raw month 0x00 / >0x12: never index the table */
+    }
+    dim = days_in_month[tm->tm_mon];
+    if (tm->tm_mon == 1 &&
+        ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+        dim = 29;
+    }
+    (void)s;
+    return tm->tm_mday >= 1 && tm->tm_mday <= dim;
+}
+
+static void dm5_r2023_write(DM5State *s, int reg, uint8_t val)
+{
+    struct tm tm;
+    int r;
+    if (reg >= 7) {
+        s->rtc_regs[reg] = val;
+        return;
+    }
+    if (!s->rtc_stage_mask) {
+        /* Seed untouched fields from the running clock. */
+        dm5_r2023_now(s, &tm);
+        s->rtc_stage[0] = dm5_bcd(tm.tm_sec);
+        s->rtc_stage[1] = dm5_bcd(tm.tm_min);
+        s->rtc_stage[2] = dm5_bcd(tm.tm_hour);
+        s->rtc_stage[3] = (uint8_t)(tm.tm_wday & 7);
+        s->rtc_stage[4] = dm5_bcd(tm.tm_mday);
+        s->rtc_stage[5] = dm5_bcd(tm.tm_mon + 1);
+        s->rtc_stage[6] = dm5_bcd((tm.tm_year + 1900) % 100);
+    }
+    s->rtc_stage[reg] = val;
+    s->rtc_stage_mask |= (uint8_t)(1U << reg);
+
+    /* Untouched fields take the running clock's current values. */
+    dm5_r2023_now(s, &tm);
+    for (r = 0; r < 7; r++) {
+        uint8_t v = s->rtc_stage[r];
+        if (!(s->rtc_stage_mask & (1U << r))) {
+            continue;
+        }
+        switch (r) {
+        case 0: tm.tm_sec = dm5_unbcd(v) % 60; break;
+        case 1: tm.tm_min = dm5_unbcd(v) % 60; break;
+        case 2: tm.tm_hour = dm5_unbcd(v) % 24; break;
+        case 3: break; /* day-of-week follows the date */
+        case 4: tm.tm_mday = 1 + (dm5_unbcd(v) - 1) % 31; break;
+        case 5: {
+            int month = dm5_unbcd(v & 0x1F);
+            /* Reject invalid BCD months outright: (0 - 1) % 12 is -1
+             * in C, 13 would silently wrap to January, and malformed
+             * BCD 0x0A..0x0C would decode as October..December. */
+            tm.tm_mon = (month >= 1 && month <= 12 &&
+                         (v & 0x0F) <= 9) ? month - 1 : -1;
+            break;
+        }
+        default: tm.tm_year = 100 + dm5_unbcd(v); break; /* 20xx */
+        }
+    }
+    if (!dm5_r2023_stage_valid(s, &tm)) {
+        return; /* keep staging until the date is valid */
+    }
+    s->rtc_stage_mask = 0;
+    tm.tm_isdst = -1;
+    s->rtc_base_host = (int64_t)mktime(&tm);
+    s->rtc_base_virt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+/* ADAU1761 power-on defaults (datasheet register map, non-zero entries;
+ * all other control registers default to 0x00). SigmaDSP program/param
+ * RAM (0x0000..0x3FFF-ish) reads back as written, 0x00 if unwritten. */
+static const struct { uint16_t reg; uint8_t val; } adau1761_defaults[] = {
+    { 0x4003, 0xFD }, /* R1 PLL M[7:0] */
+    { 0x4005, 0x0C }, /* R1 PLL N[7:0] */
+    { 0x4006, 0x10 }, /* R1 PLL R/X/Type */
+    { 0x4019, 0x10 }, /* R19 ADC control HPF */
+    { 0x4023, 0x02 }, { 0x4024, 0x02 }, { 0x4025, 0x02 },
+    { 0x4026, 0x02 }, { 0x4027, 0x02 }, /* R29..R33 output mute bits */
+    { 0x402D, 0xAA }, /* R39 serial port pad drive */
+    { 0x402F, 0xAA }, /* R40 control port pad drive */
+    { 0x4031, 0x08 }, /* R42 jack detect pin */
+    { 0x4036, 0x03 }, /* R67 dejitter control */
+};
+
 /* -------------------- 0x50000000 Peripherals (UART0..2, I2C0..1, SDHI0/eMMC) -------------------- */
 
 static uint64_t dm5_periph50_read(void *opaque, hwaddr offset, unsigned size)
@@ -2289,19 +2602,47 @@ static void dm5_periph50_write(void *opaque, hwaddr offset, uint64_t value, unsi
         int irq = (ch == 0) ? 33 : 39;
         uint32_t roff = addr & 0xFFFU;
         if (roff == 0x08) { /* IIC_C */
-            s->i2c_ctrl[ch] = val;
+            /* STOP/START/WREL command bits are self-clearing: they act
+             * on the written value but do not read back, so firmware
+             * read-modify-write sequences cannot re-trigger them. */
+            s->i2c_ctrl[ch] = val & ~0x23U;
             if (val & 0x02U) { /* START / repeated START */
+                dm5_bus_i2c_flush(s, ch);
                 s->i2c_expect_addr[ch] = true;
             }
             if (val & 0x01U) { /* STOP */
+                dm5_bus_i2c_flush(s, ch);
                 s->i2c_expect_addr[ch] = true;
                 s->i2c_have_reg[ch] = false;
             }
             if ((val & 0x20U) && s->i2c_is_read[ch]) { /* WREL: clock next read byte */
-                uint32_t key = ((uint32_t)ch << 16) | ((uint32_t)s->i2c_slave[ch] << 8) | s->i2c_reg[ch];
-                s->i2c_rx[ch] = (uint8_t)GPOINTER_TO_UINT(
-                    g_hash_table_lookup(s->i2c_regs, GUINT_TO_POINTER(key)));
-                s->i2c_reg[ch]++;
+                if (dm5_i2c_is_adau1761(s, ch)) {
+                    uint16_t reg = s->i2c_reg16[ch];
+                    uint8_t v = (uint8_t)GPOINTER_TO_UINT(g_hash_table_lookup(
+                        s->i2c_regs,
+                        GUINT_TO_POINTER(dm5_i2c_key(ch, 0x38, reg))));
+                    if (reg == 0x4007) {
+                        /* R1 PLL control last byte: bit1 Lock is read-only
+                         * status, bit0 PLLEN. Report locked when the PLL
+                         * is enabled (firmware waits a fixed delay and
+                         * never polls; this keeps readback truthful). */
+                        v = (v & ~0x02U) | ((v & 0x01U) << 1);
+                    }
+                    s->i2c_rx[ch] = v;
+                    s->i2c_reg16[ch]++;
+                } else if (dm5_i2c_is_r2023(s, ch)) {
+                    int reg = (s->i2c_reg[ch] >> 4) & 0xF;
+                    s->i2c_rx[ch] = dm5_r2023_read(s, reg);
+                    s->i2c_reg[ch] = (uint8_t)(((reg + 1) & 0xF) << 4);
+                } else {
+                    uint32_t key = dm5_i2c_key(ch, s->i2c_slave[ch],
+                                               s->i2c_reg[ch]);
+                    s->i2c_rx[ch] = (uint8_t)GPOINTER_TO_UINT(
+                        g_hash_table_lookup(s->i2c_regs,
+                                            GUINT_TO_POINTER(key)));
+                    s->i2c_reg[ch]++;
+                }
+                dm5_bus_i2c_byte(s, ch, s->i2c_rx[ch]);
                 dm5_aint_set_irq(s, irq, 1);
             }
         } else if (roff == 0x00) { /* IIC_D */
@@ -2313,12 +2654,42 @@ static void dm5_periph50_write(void *opaque, hwaddr offset, uint64_t value, unsi
                 if (!s->i2c_is_read[ch]) {
                     s->i2c_have_reg[ch] = false;
                 }
+                s->i2c_sub_bytes[ch] = 0;
+                s->bus_i2c_active[ch] = true;
+                s->bus_i2c_read[ch] = s->i2c_is_read[ch];
+                s->bus_i2c_slave[ch] = s->i2c_slave[ch];
+                s->bus_i2c_pc[ch] = dm5_get_pc(s);
+                s->bus_i2c_len[ch] = 0;
+                s->bus_i2c_total[ch] = 0;
+                s->bus_i2c_hash[ch] = 2166136261U;
             } else if (!s->i2c_is_read[ch]) {
-                if (!s->i2c_have_reg[ch]) {
+                dm5_bus_i2c_byte(s, ch, b);
+                if (dm5_i2c_is_adau1761(s, ch)) {
+                    /* 16-bit subaddress, then data with auto-increment */
+                    if (s->i2c_sub_bytes[ch] == 0) {
+                        s->i2c_reg16[ch] = (uint16_t)(b << 8);
+                        s->i2c_sub_bytes[ch] = 1;
+                    } else if (s->i2c_sub_bytes[ch] == 1) {
+                        s->i2c_reg16[ch] |= b;
+                        s->i2c_sub_bytes[ch] = 2;
+                    } else {
+                        g_hash_table_insert(
+                            s->i2c_regs,
+                            GUINT_TO_POINTER(dm5_i2c_key(ch, 0x38,
+                                                         s->i2c_reg16[ch])),
+                            GUINT_TO_POINTER((uint32_t)b));
+                        s->i2c_reg16[ch]++;
+                    }
+                } else if (!s->i2c_have_reg[ch]) {
                     s->i2c_reg[ch] = b;
                     s->i2c_have_reg[ch] = true;
+                } else if (dm5_i2c_is_r2023(s, ch)) {
+                    int reg = (s->i2c_reg[ch] >> 4) & 0xF;
+                    dm5_r2023_write(s, reg, b);
+                    s->i2c_reg[ch] = (uint8_t)(((reg + 1) & 0xF) << 4);
                 } else {
-                    uint32_t key = ((uint32_t)ch << 16) | ((uint32_t)s->i2c_slave[ch] << 8) | s->i2c_reg[ch];
+                    uint32_t key = dm5_i2c_key(ch, s->i2c_slave[ch],
+                                               s->i2c_reg[ch]);
                     g_hash_table_insert(s->i2c_regs, GUINT_TO_POINTER(key), GUINT_TO_POINTER((uint32_t)b));
                     s->i2c_reg[ch]++;
                 }
@@ -2407,6 +2778,7 @@ static void dm5_hs_write(void *opaque, hwaddr offset, uint64_t value, unsigned s
                 g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER(key), GUINT_TO_POINTER(val & 0xFFU));
                 s->spi_rx[2] = val & 0xFFU;
             }
+            dm5_bus_spi_log(s, 2, val, s->spi_rx[2]);
         }
     }
 
@@ -2587,12 +2959,38 @@ static void dm5_ctl_send(DM5State *s, const char *json_line)
 static int dm5_key_name_to_bit(DM5State *s, const char *name)
 {
     if (s->board == &olympus_ls100_board) {
-        /* LS-100 button names not in firmware; F1 = inferred row85/col7
-         * (bit 12), BIT0..BIT19 raw matrix positions. */
-        if (g_ascii_strcasecmp(name, "F1") == 0) return 12;
-        if (g_ascii_strncasecmp(name, "BIT", 3) == 0) {
+        /* LS-100 5x4 matrix, bit = row*4+col, rows 86,108,109,85,111 x
+         * cols 7,3,2,8 (table 0x301b4f94, scan FUN_3004e3b0, dispatch
+         * FUN_30090baa). Verified in emulation via checker `key state`
+         * (all 20 bits scan active-low; bits 17-19 have no event code).
+         * Event codes: UP2 DOWN3 LEFT4 RIGHT5 OK6 at the same GIO pairs
+         * and with the same codes as DM-5; REC code 0x0b likewise.
+         * Remaining names are INFERRED from the guidance key-name order
+         * (UP DOWN LEFT RIGHT OK F1 F2 F3 REC PLAY STOP ERASE HOME LIST
+         * MENU S_UP S_DOWN) against dispatch codes 7,8,9,0x0d..0x14;
+         * physical naming still needs Robbie's hardware press test.
+         * "F1" is kept at bit 12 (row85/col7) because that is the
+         * dual-boot stub trigger position (bootkey=F1); the event-code
+         * evidence instead puts a candidate F1 (code 7) at bit 9, named
+         * FN1 here, and MENU (code 0x11) at bit 12. Do not rename the
+         * trigger until the hardware press test settles it. */
+        static const struct { const char *name; int bit; } ls100_map[] = {
+            { "F3", 0 }, { "S_UP", 1 }, { "VOL_UP", 1 },
+            { "F2", 2 }, { "ERASE", 3 },
+            { "UP", 4 }, { "DOWN", 5 }, { "RIGHT", 6 }, { "HOME", 7 },
+            { "LEFT", 8 }, { "FN1", 9 }, { "OK", 10 }, { "PLAY", 15 },
+            { "STOP", 11 }, { "MENU", 12 }, { "F1", 12 },
+            { "LIST", 13 }, { "REC", 14 },
+            { "S_DOWN", 16 }, { "VOL_DOWN", 16 },
+        };
+        if (g_ascii_strncasecmp(name, "BIT", 3) == 0 && name[3] >= '0' && name[3] <= '9') {
             int b = atoi(name + 3);
             return (b >= 0 && b < 20) ? b : -1;
+        }
+        for (int i = 0; i < (int)ARRAY_SIZE(ls100_map); i++) {
+            if (g_ascii_strcasecmp(name, ls100_map[i].name) == 0) {
+                return ls100_map[i].bit;
+            }
         }
         return -1;
     }
@@ -2956,6 +3354,19 @@ static void dm5_reset(void *opaque)
     /* sbprc (SPI0) reg 4 bit 0 = microSD Card Detect (active-low: 1 = no card inserted) */
     g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER((0U << 8) | 4U),
                         GUINT_TO_POINTER(s->sdhi[0].present ? 0x00U : 0x01U));
+    if (s->board == &olympus_ls100_board) {
+        /* ADAU1761 power-on defaults + R2023 RTC seeded from host time */
+        for (size_t i = 0; i < ARRAY_SIZE(adau1761_defaults); i++) {
+            g_hash_table_insert(
+                s->i2c_regs,
+                GUINT_TO_POINTER(dm5_i2c_key(0, 0x38,
+                                             adau1761_defaults[i].reg)),
+                GUINT_TO_POINTER((uint32_t)adau1761_defaults[i].val));
+        }
+        s->rtc_base_host = (int64_t)time(NULL);
+        s->rtc_base_virt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        memset(s->rtc_regs, 0, sizeof(s->rtc_regs));
+    }
     s->key_mask = s->boot_key_mask;
     s->key_release_pending = 0;
     memset(s->key_down_ns, 0, sizeof(s->key_down_ns));
@@ -3101,6 +3512,9 @@ static void olympus_init(MachineState *machine, const OlympusBoard *board)
             }
             if (strstr(machine->kernel_cmdline, "trace=stderr")) {
                 s->trace_mmio_stderr = true;
+            }
+            if (strstr(machine->kernel_cmdline, "trace=bus")) {
+                s->trace_bus = true;
             }
             const char *bk = strstr(machine->kernel_cmdline, "bootkey=");
             if (bk) {

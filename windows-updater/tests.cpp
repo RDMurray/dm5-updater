@@ -201,6 +201,26 @@ static void test_custom_and_cli() {
   expect_throw([&] { resolve_cli_firmware(conflict); },
                "ls100-1.40 with --device dm5");
 
+  // An explicitly selected custom profile must not stage the other
+  // model's known stock image. Fake a stock profile whose digest matches
+  // the synthetic image, then check both target models.
+  string digest = sha256(good_img);
+  Firmware fake_stock[] = {{"1.51", "1.51", "fake DM-5 stock", good_img.size(),
+                            digest.c_str(), 0, "", 21, "t2020_firm.bin",
+                            PART1_MAX_BYTES, true}};
+  expect_throw(
+      [&] {
+        reject_conflicting_stock(good_img, 29, fake_stock,
+                                 std::size(fake_stock));
+      },
+      "custom LS-100 profile with DM-5 stock image");
+  reject_conflicting_stock(good_img, 21, fake_stock, std::size(fake_stock));
+
+  // Recorder labels derive from the model ID.
+  if (string(model_name(29)) != "Olympus LS-100" ||
+      string(model_name(21)) != "Olympus DM-5")
+    throw Error("Recorder model labels are wrong");
+
   // The LS-100 selector is separate from the expected installed version:
   // a recorder reporting "Ver 1.400" passes verification for ls100-1.40.
   Firmware ls100_stock = resolve_cli_firmware(parse_cli_args(

@@ -149,6 +149,13 @@ static const Firmware FW[] = {
 static bool is_custom_firmware(const Firmware &f) {
   return string(f.selector) == "custom";
 }
+static const char *model_name(int device_id) {
+  if (device_id == 21)
+    return "Olympus DM-5";
+  if (device_id == 29)
+    return "Olympus LS-100";
+  return "Olympus recorder";
+}
 static const Firmware &custom_firmware_for(int device_id) {
   for (const auto &f : FW)
     if (is_custom_firmware(f) && f.device_id == device_id)
@@ -170,6 +177,29 @@ static void validate_custom_firmware(const vector<unsigned char> &b,
 static bool valid(const vector<unsigned char> &b, size_t size,
                   const char *digest) {
   return b.size() == size && sha256(b) == digest;
+}
+// A custom profile must not become a way to stage the other model's known
+// stock image: check the loaded bytes against every stock profile and
+// reject a conflicting model before staging.
+static void reject_conflicting_stock(const vector<unsigned char> &b,
+                                     int target_device_id,
+                                     const Firmware *profiles,
+                                     size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    const Firmware &f = profiles[i];
+    if (is_custom_firmware(f) || f.device_id == target_device_id)
+      continue;
+    if (valid(b, f.size, f.digest) ||
+        valid(b, f.installer_size, f.installer_digest))
+      throw Error(string("Firmware is the known stock image for the ") +
+                  model_name(f.device_id) +
+                  " but the custom target model is the " +
+                  model_name(target_device_id) + "; refusing to stage");
+  }
+}
+static void reject_conflicting_stock(const vector<unsigned char> &b,
+                                     int target_device_id) {
+  reject_conflicting_stock(b, target_device_id, FW, std::size(FW));
 }
 static wstring tempname() {
   wchar_t dir[MAX_PATH], p[MAX_PATH];
@@ -306,6 +336,7 @@ static vector<unsigned char> firmware(const Firmware &f,
       throw Error("Select a custom firmware .bin image");
     auto b = readfile(source, f.part1_max);
     validate_custom_firmware(b, f.part1_max);
+    reject_conflicting_stock(b, f.device_id);
     return b;
   }
   wstring p = cachepath(f);
@@ -862,7 +893,8 @@ static void refresh(bool show_status = true) {
     const auto &v = devices[i];
     if (v.usb == selected_usb)
       selection = i;
-    wstring text = L"Olympus DM-5 (" + v.root + L") - firmware " +
+    wstring text = widen(model_name(v.device_id)) + L" (" + v.root +
+                   L") - firmware " +
                    (v.firmware_version.empty() ? L"unknown"
                                                : widen(v.firmware_version));
     SendMessageW(deviceBox, CB_ADDSTRING, 0, (LPARAM)text.c_str());
@@ -874,7 +906,8 @@ static void refresh(bool show_status = true) {
   } else if (show_status)
     SetWindowTextW(
         statusBox,
-        L"No DM-5 found. Connect it in USB storage mode and select Refresh.");
+        L"No recorder found. Connect it in USB storage mode and select "
+        L"Refresh.");
 }
 static HWND control(const wchar_t *cls, const wchar_t *txt, DWORD style, int x,
                     int y, int w, int h, int id) {
@@ -1234,17 +1267,20 @@ static int run_cli(const vector<wstring> &args) {
           js += "{\"root\":\"" + json_escape(narrow(unique[i].root)) +
                 "\",\"disk\":" + to_string(unique[i].disk) +
                 ",\"usb\":\"" + json_escape(narrow(unique[i].usb)) +
-                "\",\"firmware\":\"" + json_escape(unique[i].firmware_version) +
+                "\",\"model\":\"" + json_escape(model_name(unique[i].device_id)) +
+                "\",\"device_id\":" + to_string(unique[i].device_id) +
+                ",\"firmware\":\"" + json_escape(unique[i].firmware_version) +
                 "\"}";
         }
         js += "]}";
         write_console_line(STD_OUTPUT_HANDLE, js);
       } else if (unique.empty()) {
-        write_console_line(STD_OUTPUT_HANDLE, "No Olympus DM-5 found.");
+        write_console_line(STD_OUTPUT_HANDLE, "No Olympus recorder found.");
       } else {
         for (const auto &v : unique) {
           write_console_line(STD_OUTPUT_HANDLE,
-                             "Olympus DM-5 (" + narrow(v.root) +
+                             string(model_name(v.device_id)) + " (" +
+                                 narrow(v.root) +
                                  ") disk=" + to_string(v.disk) + " firmware=" +
                                  (v.firmware_version.empty()
                                       ? "unknown"
@@ -1261,9 +1297,9 @@ static int run_cli(const vector<wstring> &args) {
         matching.push_back(v);
     }
     if (matching.empty())
-      throw Error("No matching Olympus DM-5 recorder found");
+      throw Error("No matching Olympus recorder found");
     if (matching.size() > 1)
-      throw Error("Multiple Olympus DM-5 recorders found; specify --drive X:");
+      throw Error("Multiple Olympus recorders found; specify --drive X:");
     string installed = update(matching[0], f, opt.firmware_path);
     if (opt.json) {
       string js = "{\"ok\":true,\"command\":\"update\",\"target\":\"" +

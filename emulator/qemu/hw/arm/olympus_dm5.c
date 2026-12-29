@@ -321,6 +321,17 @@ typedef struct DM5State {
     bool boot_sram;
     bool trace_mmio;
     bool trace_mmio_stderr;
+    bool trace_bus; /* -append trace=bus: compact I2C/SPI transaction log */
+
+    /* Bus-trace segment accumulation (per I2C channel) */
+    bool bus_i2c_active[2];
+    bool bus_i2c_read[2];
+    uint8_t bus_i2c_slave[2];
+    uint32_t bus_i2c_pc[2];
+    uint8_t bus_i2c_data[2][24];
+    int bus_i2c_len[2];   /* bytes stored in bus_i2c_data */
+    int bus_i2c_total[2]; /* total bytes in segment */
+    uint32_t bus_i2c_hash[2];
 
     /* MMIO Trace ring buffer + first-seen unique boot log */
     DM5MmioEvent mmio_log[DM5_MMIO_LOG_CAP];
@@ -368,6 +379,56 @@ static void dm5_log_mmio(DM5State *s, uint32_t addr, uint32_t val,
                 (unsigned long long)s->mmio_log[idx].seq,
                 is_write ? "W" : "R", size * 8, addr, val, pc);
     }
+}
+
+/* -------------------- Bus transaction trace (-append trace=bus) --------------------
+ * Logging only; no behavioural effect. One line per I2C segment (flushed at
+ * STOP or repeated START) and per SPI TX word, to stderr:
+ *   [BUS] I2C0 W slave=0x38 len=3 data=40 00 01 pc=0x30040xxx
+ *   [BUS] I2C1 R slave=0x32 len=1 data=00 pc=0x3006xxxx
+ *   [BUS] SPI0 tx=0x1234 reg=0x09 W data=0x34 rx=0x34 pc=0x30068xxx
+ * Segments longer than 24 bytes print the first 24 plus total length and an
+ * FNV-1a hash of the whole segment (SigmaDSP bulk loads). */
+
+static void dm5_bus_i2c_flush(DM5State *s, int ch)
+{
+    if (!s->trace_bus || !s->bus_i2c_active[ch]) {
+        return;
+    }
+    fprintf(stderr, "[BUS] I2C%d %c slave=0x%02x len=%d data=",
+            ch, s->bus_i2c_read[ch] ? 'R' : 'W',
+            s->bus_i2c_slave[ch], s->bus_i2c_total[ch]);
+    for (int i = 0; i < s->bus_i2c_len[ch]; i++) {
+        fprintf(stderr, "%s%02x", i ? " " : "", s->bus_i2c_data[ch][i]);
+    }
+    if (s->bus_i2c_total[ch] > s->bus_i2c_len[ch]) {
+        fprintf(stderr, " ... hash=%08x", s->bus_i2c_hash[ch]);
+    }
+    fprintf(stderr, " pc=0x%08x\n", s->bus_i2c_pc[ch]);
+    s->bus_i2c_active[ch] = false;
+}
+
+static void dm5_bus_i2c_byte(DM5State *s, int ch, uint8_t b)
+{
+    if (!s->trace_bus || !s->bus_i2c_active[ch]) {
+        return;
+    }
+    if (s->bus_i2c_len[ch] < 24) {
+        s->bus_i2c_data[ch][s->bus_i2c_len[ch]++] = b;
+    }
+    s->bus_i2c_total[ch]++;
+    s->bus_i2c_hash[ch] = (s->bus_i2c_hash[ch] ^ b) * 16777619U;
+}
+
+static void dm5_bus_spi_log(DM5State *s, int ch, uint32_t tx, uint32_t rx)
+{
+    if (!s->trace_bus) {
+        return;
+    }
+    fprintf(stderr, "[BUS] SPI%d tx=0x%04x reg=0x%02x %c data=0x%02x rx=0x%02x pc=0x%08x\n",
+            ch, tx & 0xFFFFU, (tx >> 9) & 0x7FU,
+            (tx & 0x100U) ? 'R' : 'W', tx & 0xFFU, rx & 0xFFU,
+            dm5_get_pc(s));
 }
 
 /* -------------------- AINT (0xC0020000) -------------------- */
@@ -1374,6 +1435,7 @@ static void dm5_apb_write(void *opaque, hwaddr offset, uint64_t value, unsigned 
                 g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER(key), GUINT_TO_POINTER(val & 0xFFU));
                 s->spi_rx[ch] = val & 0xFFU;
             }
+            dm5_bus_spi_log(s, ch, val, s->spi_rx[ch]);
         }
     } else if (addr == 0xC0110000U && val == 0U) {
         /* SMU DSP reset deasserted (FUN_301c5ab6(0)): deliver 3 boot-ready IPC phases */
@@ -2294,9 +2356,11 @@ static void dm5_periph50_write(void *opaque, hwaddr offset, uint64_t value, unsi
         if (roff == 0x08) { /* IIC_C */
             s->i2c_ctrl[ch] = val;
             if (val & 0x02U) { /* START / repeated START */
+                dm5_bus_i2c_flush(s, ch);
                 s->i2c_expect_addr[ch] = true;
             }
             if (val & 0x01U) { /* STOP */
+                dm5_bus_i2c_flush(s, ch);
                 s->i2c_expect_addr[ch] = true;
                 s->i2c_have_reg[ch] = false;
             }
@@ -2304,6 +2368,7 @@ static void dm5_periph50_write(void *opaque, hwaddr offset, uint64_t value, unsi
                 uint32_t key = ((uint32_t)ch << 16) | ((uint32_t)s->i2c_slave[ch] << 8) | s->i2c_reg[ch];
                 s->i2c_rx[ch] = (uint8_t)GPOINTER_TO_UINT(
                     g_hash_table_lookup(s->i2c_regs, GUINT_TO_POINTER(key)));
+                dm5_bus_i2c_byte(s, ch, s->i2c_rx[ch]);
                 s->i2c_reg[ch]++;
                 dm5_aint_set_irq(s, irq, 1);
             }
@@ -2316,7 +2381,15 @@ static void dm5_periph50_write(void *opaque, hwaddr offset, uint64_t value, unsi
                 if (!s->i2c_is_read[ch]) {
                     s->i2c_have_reg[ch] = false;
                 }
+                s->bus_i2c_active[ch] = true;
+                s->bus_i2c_read[ch] = s->i2c_is_read[ch];
+                s->bus_i2c_slave[ch] = s->i2c_slave[ch];
+                s->bus_i2c_pc[ch] = dm5_get_pc(s);
+                s->bus_i2c_len[ch] = 0;
+                s->bus_i2c_total[ch] = 0;
+                s->bus_i2c_hash[ch] = 2166136261U;
             } else if (!s->i2c_is_read[ch]) {
+                dm5_bus_i2c_byte(s, ch, b);
                 if (!s->i2c_have_reg[ch]) {
                     s->i2c_reg[ch] = b;
                     s->i2c_have_reg[ch] = true;
@@ -2410,6 +2483,7 @@ static void dm5_hs_write(void *opaque, hwaddr offset, uint64_t value, unsigned s
                 g_hash_table_insert(s->spi_regs, GUINT_TO_POINTER(key), GUINT_TO_POINTER(val & 0xFFU));
                 s->spi_rx[2] = val & 0xFFU;
             }
+            dm5_bus_spi_log(s, 2, val, s->spi_rx[2]);
         }
     }
 
@@ -3104,6 +3178,9 @@ static void olympus_init(MachineState *machine, const OlympusBoard *board)
             }
             if (strstr(machine->kernel_cmdline, "trace=stderr")) {
                 s->trace_mmio_stderr = true;
+            }
+            if (strstr(machine->kernel_cmdline, "trace=bus")) {
+                s->trace_bus = true;
             }
             const char *bk = strstr(machine->kernel_cmdline, "bootkey=");
             if (bk) {

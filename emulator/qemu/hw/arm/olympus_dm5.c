@@ -2497,8 +2497,10 @@ static void dm5_r2023_write(DM5State *s, int reg, uint8_t val)
         case 5: {
             int month = dm5_unbcd(v & 0x1F);
             /* Reject invalid BCD months outright: (0 - 1) % 12 is -1
-             * in C, and 13 would silently wrap to January. */
-            tm.tm_mon = (month >= 1 && month <= 12) ? month - 1 : -1;
+             * in C, 13 would silently wrap to January, and malformed
+             * BCD 0x0A..0x0C would decode as October..December. */
+            tm.tm_mon = (month >= 1 && month <= 12 &&
+                         (v & 0x0F) <= 9) ? month - 1 : -1;
             break;
         }
         default: tm.tm_year = 100 + dm5_unbcd(v); break; /* 20xx */

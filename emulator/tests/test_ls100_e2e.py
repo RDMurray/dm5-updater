@@ -157,6 +157,9 @@ class TestLS100Boot(unittest.TestCase):
                 self.assertEqual(rtc_read(5), 0x00)
                 rtc_write(5, 0x13)
                 self.assertEqual(rtc_read(5), 0x13)
+                for malformed in (0x0A, 0x0B, 0x0C):
+                    rtc_write(5, malformed)
+                    self.assertEqual(rtc_read(5), malformed)
                 rtc_write(5, 0x03)
                 self.assertEqual(
                     [rtc_read(4), rtc_read(5), rtc_read(6)],

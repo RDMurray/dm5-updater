@@ -10,13 +10,26 @@
 
 /* Streaming PCM configuration:
  * Vocalizer outputs 16,000 Hz 16-bit signed mono PCM.
- * Request 1,200 bytes (600 samples = 37.5 ms) per callback so the VERY FIRST chunk
- * upsampled to 44.1 kHz stereo (~1,654 frames = 6,616 B) immediately fills AUDSOD's
- * 0x1800-byte (6,144 B) DMA block and starts playing out the speaker right away!
+ * - Direct AUDDEV (Voice Guide speed == 100%, AUDSOD bypassed): request 640 B (320 samples = 20 ms)
+ *   for initial chunk(s) so first audio hits PCM0 DMA sooner, then 1,200 B (37.5 ms) steady-state.
+ * - AUDSOD active (speed != 100%): request 1,200 B (37.5 ms -> ~6,616 B @ 44.1 kHz stereo) from
+ *   chunk #1 so AUDSOD's 0x1800-byte (6,144 B) block trigger fires on the very first callback.
  */
+#define TTS_VOC_FIRST_CHUNK_BYTES 640u
 #define TTS_VOC_CHUNK_BYTES       1200u
 #define TTS_RING_SLOTS            8u
 #define TTS_SLOT_MAX_FRAMES       2048u /* 2048 stereo frames = 4096 int16_t = 8192 B */
+
+/* Leading silence trimmer parameters (16 kHz mono input, 44.1/48 kHz stereo output fade) */
+#define TTS_TRIM_THRESHOLD        96     /* ~-50 dBFS: skips Vocalizer padding, preserves /s/, /f/, /h/ */
+#define TTS_TRIM_PREROLL_SAMPLES  32u    /* 2.0 ms pre-roll lookback @ 16 kHz */
+#define TTS_TRIM_MAX_SAMPLES      2400u  /* 150 ms cap so quiet speech is never discarded */
+#define TTS_TRIM_FADE_OUT_FRAMES  64u    /* ~1.45 ms linear fade-in @ 44.1 kHz (power-of-2 shift >> 6) */
+
+/* Warm Wolfson DAC + AUDDEV handle idle hold */
+#define TTS_WARM_HOLD_MS          1500u
+#define TTS_WARM_POLL_MS          10u
+#define TTS_COMPETING_STATUS_MASK 0x006Bu /* Rec(0x01) | Play(0x02) | Aux(0x08) | Beep(0x20) | USB(0x40) */
 
 typedef struct {
     void    *mbx_next;   /* +0x00: T-Kernel mailbox queue link */
@@ -76,7 +89,18 @@ static uint8_t     g_voc_chunk_buf[TTS_VOC_CHUNK_BYTES + 16];
 static TtsRingSlot g_ring[TTS_RING_SLOTS];
 static uint32_t    g_ring_head = 0;
 
-/* Per-utterance streaming resampler & control state */
+/* Warm AudCtrl handle metadata (kept alive across rapid utterances when direct AUDDEV) */
+static int      g_warm_valid = 0;
+static int      g_warm_is_textreader = 0;
+static int      g_warm_use_audsod = 0;
+static uint16_t g_warm_speed = 100u;
+static uint16_t g_warm_volume = 0u;
+static uint32_t g_warm_out_sr = 44100u;
+static int      g_warm_hp_flag = 0;
+static int      g_warm_dac_zero = 0;
+static int      g_warm_dac_vol = -1;
+
+/* Per-utterance streaming resampler, silence-trimmer & control state */
 static uint32_t g_out_sr = 44100u;
 static uint32_t g_step_q16 = 23779u; /* (16000 << 16) / 44100 */
 static uint32_t g_phase_q16 = 0;
@@ -85,6 +109,9 @@ static int      g_has_prev = 0;
 static int      g_chunks_pushed = 0;
 static int      g_eos_sent = 0;
 static int      g_aborted = 0;
+static int      g_trim_active = 0;
+static uint32_t g_trim_skipped_samples = 0;
+static uint32_t g_fade_out_idx = TTS_TRIM_FADE_OUT_FRAMES;
 
 /* Per-utterance timing telemetry (ms via tk_get_otm) */
 static uint32_t g_t_enq = 0;
@@ -94,6 +121,9 @@ static uint32_t g_t_first_chunk = 0;
 static uint32_t g_t_voc_done = 0;
 static uint32_t g_t_eos = 0;
 static uint32_t g_last_chunks = 0;
+static uint32_t g_last_trim_ms = 0;
+static int      g_last_warm_hit = 0;
+static int      g_last_direct = 0;
 static int      g_last_aborted = 0;
 
 static uint32_t now_ms(void) {
@@ -114,14 +144,15 @@ void fmode_tts_format_stats(char *out, size_t out_sz) {
     uint32_t d_eos    = g_t_eos - g_t_open_done;
     update_snprintf(
         out, out_sz,
-        "ttsstats: broker=%ums open=%ums first_chunk=%ums voc_done=%ums eos=%ums chunks=%u abort=%d sr=%u",
+        "ttsstats: broker=%ums open=%ums first_chunk=%ums voc_done=%ums eos=%ums chunks=%u trim=%ums warm=%d direct=%d abort=%d sr=%u",
         (unsigned)d_broker, (unsigned)d_open, (unsigned)d_first,
         (unsigned)d_voc, (unsigned)d_eos, (unsigned)g_last_chunks,
+        (unsigned)g_last_trim_ms, g_last_warm_hit, g_last_direct,
         g_last_aborted, (unsigned)g_out_sr);
 }
 
 /* Upstream completion callback object registered on AUDSOD / AUDDEV (vtable +0x28).
- * AUDSOD (FUN_300668fa) and AUDDEV (FUN_3004ac86/ad38) invoke vtable[0x28/4](self, pkt, status)
+ * AUDSOD (FUN_300668fa) and AUDDEV (FUN_3004ac86/FUN_30334f00) invoke vtable[0x28/4](self, pkt, status)
  * as soon as each AudCtrlPcmPkt is copied out (status=1) or flushed on stop (status=2),
  * and AUDSOD only clears its internal iStack_1c cursor when this upstream object is non-NULL!
  */
@@ -181,6 +212,16 @@ static void reset_ring_slots(void) {
     g_ring_head = 0;
 }
 
+static void drain_audctrl_notify_mbx(void *handle) {
+    int mbx = *DM5_TTS_AUDCTRL_MBX_ADDR;
+    if (mbx > 0 && handle != NULL) {
+        void *stale = NULL;
+        while (tk_rcv_mbx(mbx, &stale, 0) == 0 && stale != NULL) {
+            AudCtrlRelNotifyMsg(handle, stale);
+        }
+    }
+}
+
 /* Acquires the next free ring slot, waiting briefly if AudCtrl is backpressured.
  * Returns NULL immediately if the utterance is cancelled/superseded.
  */
@@ -218,31 +259,27 @@ static int push_slot_to_audctrl(uint8_t *tts_ctx, TtsRingSlot *slot, uint32_t fr
     }
     if (g_chunks_pushed == 0) {
         g_t_first_chunk = now_ms();
+        g_last_trim_ms = g_trim_skipped_samples / 16u; /* 16 samples/ms @ 16 kHz */
     }
     g_chunks_pushed++;
     g_last_chunks = (uint32_t)g_chunks_pushed;
     return 0;
 }
 
-/* ---- Hook 6: Replaces FUN_3015a23a(tts_ctx) (stop & close AudCtrl handle) ---- */
+/* ---- Hook 6: Replaces FUN_3015a23a(tts_ctx) (full stop & close AudCtrl handle) ---- */
 __attribute__((used))
 int hook_tts_stop_audctrl(uint8_t *tts_ctx) {
     int rc = 0;
     void *handle = *(void **)(tts_ctx + 0x34);
+    g_warm_valid = 0;
+    g_warm_use_audsod = 0;
     if (handle != NULL) {
         fw_audio_stop_notify();
         for (int i = 0; i < 50 && fw_tts_wait_busy_flag() != 0; i++) {
             tk_dly_tsk(10);
         }
         AudCtrlStop(handle);
-        /* Drain any stale EOS/notification packets left on AudCtrl mailbox before closing */
-        int mbx = *DM5_TTS_AUDCTRL_MBX_ADDR;
-        if (mbx > 0) {
-            void *stale = NULL;
-            while (tk_rcv_mbx(mbx, &stale, 0) == 0 && stale != NULL) {
-                AudCtrlRelNotifyMsg(handle, stale);
-            }
-        }
+        drain_audctrl_notify_mbx(handle);
         *DM5_TTS_ACTIVE_HDL_SLOT = NULL;
         rc = AudCtrlCloseHandle(handle);
         *(void **)(tts_ctx + 0x34) = NULL;
@@ -251,35 +288,93 @@ int hook_tts_stop_audctrl(uint8_t *tts_ctx) {
     return rc;
 }
 
+typedef struct {
+    AudCtrlStreamOpts opts;
+    int               is_textreader;
+    int               use_audsod;
+    int               hp_flag;
+    int               play_vol;
+    int               dac_zero;
+    uint32_t          out_sr;
+} TtsTargetCfg;
+
+static void tts_resolve_target_cfg(const uint8_t *tts_ctx, TtsTargetCfg *cfg) {
+    dm5_memset(cfg, 0, sizeof(*cfg));
+    int16_t mode = *(const int16_t *)(tts_ctx + 0x2e);
+    cfg->is_textreader = (mode == 8) ? 1 : 0;
+    cfg->hp_flag = fw_get_headphone_flag();
+    cfg->play_vol = fw_play_opt_get1();
+    cfg->dac_zero = (cfg->play_vol == 0) ? 1 : 0;
+
+    if (cfg->is_textreader) {
+        /* TextReader mode */
+        cfg->opts.volume = 30u;
+        cfg->opts.speed = (uint16_t)fw_play_opt_speed();
+    } else {
+        int vol_lvl = fw_tts_get_vol_level();
+        cfg->opts.volume = (uint16_t)fw_tts_vol_from_level((uint32_t)vol_lvl);
+        cfg->opts.speed = (uint16_t)fw_tts_get_speed();
+    }
+
+    /* Bypass AUDSOD (saves 35 ms block buffer + DSP IPC) whenever speed == 100% (Normal) */
+    cfg->use_audsod = (((fw_get_audio_status() & 2u) == 0u) && (cfg->opts.speed != 100u)) ? 1 : 0;
+    cfg->opts.flags = cfg->use_audsod ? 1u : 0u;
+    cfg->out_sr = (*DM5_CODEC_SR_CACHE_ADDR == 48000u) ? 48000u : 44100u;
+}
+
+/* Fast warm reset of an already-open direct-AUDDEV stream handle (<0.2 ms).
+ * AUDDEV::Stop (FUN_3004ac86) flushes its mailbox, invokes our vtable+0x28 callback, and
+ * resets internal cursors; AUDDEV::Run (FUN_3004abea) restores RUNNING state (3).
+ */
+static int tts_warm_reset_auddev(void *handle, const TtsTargetCfg *cfg) {
+    int rc = AudCtrlStop(handle);
+    if (rc != 0) {
+        return rc;
+    }
+    drain_audctrl_notify_mbx(handle);
+    reset_ring_slots();
+
+    if (cfg->is_textreader && cfg->play_vol != g_warm_dac_vol) {
+        fw_codec_set_dac_vol((uint32_t)cfg->play_vol, cfg->hp_flag);
+        g_warm_dac_vol = cfg->play_vol;
+    }
+
+    rc = AudCtrlSetNotifyMbx(handle, *DM5_TTS_AUDCTRL_MBX_ADDR);
+    if (rc != 0) {
+        return rc;
+    }
+    if (cfg->opts.volume != g_warm_volume) {
+        rc = AudCtrlSetVolume(handle, cfg->opts.volume);
+        if (rc != 0) {
+            return rc;
+        }
+        g_warm_volume = cfg->opts.volume;
+    }
+
+    rc = AudCtrlRun(handle);
+    if (rc != 0) {
+        return rc;
+    }
+
+    g_out_sr = cfg->out_sr;
+    g_step_q16 = (g_out_sr == 48000u) ? 21845u : 23779u;
+    return 0;
+}
+
 /* Opens AudCtrlRenderStream (mirroring FUN_3015b7cc), attaches our upstream callback
  * BEFORE AudCtrlRun so multi-chunk streaming & completion callbacks work cleanly.
  */
-static int tts_open_audctrl(uint8_t *tts_ctx) {
-    AudCtrlStreamOpts opts;
-    dm5_memset(&opts, 0, sizeof(opts));
+static int tts_open_audctrl(uint8_t *tts_ctx, const TtsTargetCfg *cfg) {
+    AudCtrlStreamOpts opts = cfg->opts;
 
-    int16_t mode = *(int16_t *)(tts_ctx + 0x2e);
-    if (mode == 8) {
-        /* TextReader mode */
-        int hp = fw_get_headphone_flag();
-        int vol = fw_play_opt_get1();
-        fw_codec_set_dac_vol((uint32_t)vol, hp);
-        opts.volume = 30u;
-        opts.speed = (uint16_t)fw_play_opt_speed();
-    } else {
-        fw_tts_route_audio();
-        opts.volume = (uint16_t)fw_tts_get_volume();
-        opts.speed = (uint16_t)fw_tts_get_speed();
+    if (cfg->is_textreader) {
+        fw_codec_set_dac_vol((uint32_t)cfg->play_vol, cfg->hp_flag);
     }
 
-    if (fw_play_opt_get1() == 0) {
+    if (cfg->dac_zero) {
         fw_codec_clk_lock(1);
-        fw_codec_set_dac_vol(0u, fw_get_headphone_flag());
+        fw_codec_set_dac_vol(0u, cfg->hp_flag);
         fw_codec_clk_lock(0);
-    }
-
-    if ((fw_get_audio_status() & 2u) == 0) {
-        opts.flags = 1u; /* Enable AUDSOD speed control */
     }
 
     void *handle = NULL;
@@ -307,7 +402,7 @@ static int tts_open_audctrl(uint8_t *tts_ctx) {
         }
     }
 
-    g_out_sr = (*DM5_CODEC_SR_CACHE_ADDR == 48000u) ? 48000u : 44100u;
+    g_out_sr = cfg->out_sr;
     g_step_q16 = (g_out_sr == 48000u) ? 21845u : 23779u; /* (16000 << 16) / out_sr */
 
     rc = AudCtrlRun(handle);
@@ -315,6 +410,16 @@ static int tts_open_audctrl(uint8_t *tts_ctx) {
         hook_tts_stop_audctrl(tts_ctx);
         return rc;
     }
+
+    g_warm_valid = 1;
+    g_warm_is_textreader = cfg->is_textreader;
+    g_warm_use_audsod = cfg->use_audsod;
+    g_warm_speed = cfg->opts.speed;
+    g_warm_volume = cfg->opts.volume;
+    g_warm_out_sr = cfg->out_sr;
+    g_warm_hp_flag = cfg->hp_flag;
+    g_warm_dac_zero = cfg->dac_zero;
+    g_warm_dac_vol = cfg->play_vol;
     return 0;
 }
 
@@ -322,8 +427,9 @@ static int tts_open_audctrl(uint8_t *tts_ctx) {
 __attribute__((used))
 int hook_tts_prepare(uint8_t *tts_ctx) {
     g_t_prep = now_ms();
-    hook_tts_stop_audctrl(tts_ctx);
-    reset_ring_slots();
+
+    TtsTargetCfg cfg;
+    tts_resolve_target_cfg(tts_ctx, &cfg);
 
     g_phase_q16 = 0;
     g_prev_sample = 0;
@@ -333,8 +439,31 @@ int hook_tts_prepare(uint8_t *tts_ctx) {
     g_aborted = 0;
     g_last_aborted = 0;
     g_last_chunks = 0;
+    g_trim_active = 1;
+    g_trim_skipped_samples = 0;
+    g_last_trim_ms = 0;
+    g_fade_out_idx = TTS_TRIM_FADE_OUT_FRAMES;
+    g_last_direct = cfg.use_audsod ? 0 : 1;
 
-    int rc = tts_open_audctrl(tts_ctx);
+    int rc = -1;
+    void *handle = *(void **)(tts_ctx + 0x34);
+    if (handle != NULL && g_warm_valid && !g_warm_use_audsod && !cfg.use_audsod &&
+        g_warm_is_textreader == cfg.is_textreader && g_warm_speed == cfg.opts.speed &&
+        g_warm_out_sr == cfg.out_sr && g_warm_hp_flag == cfg.hp_flag &&
+        g_warm_dac_zero == cfg.dac_zero) {
+        rc = tts_warm_reset_auddev(handle, &cfg);
+        if (rc == 0) {
+            g_last_warm_hit = 1;
+        }
+    }
+
+    if (rc != 0) {
+        g_last_warm_hit = 0;
+        hook_tts_stop_audctrl(tts_ctx);
+        reset_ring_slots();
+        rc = tts_open_audctrl(tts_ctx, &cfg);
+    }
+
     g_t_open_done = now_ms();
     g_t_first_chunk = g_t_open_done;
     g_t_voc_done = g_t_open_done;
@@ -366,16 +495,19 @@ uint32_t hook_tts_vocalizer_cb(void *inst1, uint32_t inst2, uint8_t *tts_ctx, ui
             g_aborted = 1;
             return 1;
         }
+        uint32_t req_bytes = (!g_warm_use_audsod && g_chunks_pushed == 0)
+                                 ? TTS_VOC_FIRST_CHUNK_BYTES
+                                 : TTS_VOC_CHUNK_BYTES;
         uint32_t *req = *(uint32_t **)(ev + 4);
         req[2] = (uint32_t)g_voc_chunk_buf;       /* +0x08: PCM buffer ptr */
-        req[1] = TTS_VOC_CHUNK_BYTES;             /* +0x04: 1200 B = 600 samples = 37.5 ms */
+        req[1] = req_bytes;                       /* +0x04: 640 B first (direct) / 1200 B steady */
         req[4] = *(uint32_t *)(tts_ctx + 0xa4);   /* +0x10: marker buffer */
         req[3] = 0x32u;                           /* +0x0C: max markers */
         return 0;
     }
 
     if (ev_type == 0x10) {
-        /* Synthesized 16 kHz mono PCM chunk ready -> upsample & push to AudCtrl immediately! */
+        /* Synthesized 16 kHz mono PCM chunk ready -> trim leading silence, upsample & push! */
         if (tts_should_abort(tts_ctx)) {
             g_aborted = 1;
             return 1;
@@ -386,6 +518,36 @@ uint32_t hook_tts_vocalizer_cb(void *inst1, uint32_t inst2, uint8_t *tts_ctx, ui
         uint32_t in_samples = in_bytes >> 1;
         if (!in_mono || in_samples == 0) {
             return 0;
+        }
+
+        /* Strip Vocalizer's leading silence padding while preserving a 2 ms attack pre-roll */
+        if (g_trim_active) {
+            uint32_t found = in_samples;
+            for (uint32_t i = 0; i < in_samples; i++) {
+                int32_t v = (int32_t)in_mono[i];
+                if (v < 0) v = -v;
+                if (v >= TTS_TRIM_THRESHOLD || (g_trim_skipped_samples + i) >= TTS_TRIM_MAX_SAMPLES) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found == in_samples) {
+                g_trim_skipped_samples += in_samples;
+                return 0;
+            }
+            uint32_t start = (found > TTS_TRIM_PREROLL_SAMPLES)
+                                 ? (found - TTS_TRIM_PREROLL_SAMPLES)
+                                 : 0u;
+            g_trim_skipped_samples += start;
+            g_trim_active = 0;
+            if (g_trim_skipped_samples > 0) {
+                g_fade_out_idx = 0u; /* Smooth ~1.45 ms fade-in so trimmed onset has zero click */
+            }
+            in_mono += start;
+            in_samples -= start;
+            if (in_samples == 0) {
+                return 0;
+            }
         }
 
         TtsRingSlot *slot = acquire_ring_slot(tts_ctx);
@@ -416,7 +578,12 @@ uint32_t hook_tts_vocalizer_cb(void *inst1, uint32_t inst2, uint8_t *tts_ctx, ui
             int32_t frac = (int32_t)(phase & 0xFFFFu);
             int32_t s0 = (idx == 0) ? (int32_t)g_prev_sample : (int32_t)in_mono[idx - 1u];
             int32_t s1 = (int32_t)in_mono[idx];
-            int16_t sample = (int16_t)(s0 + (((s1 - s0) * frac) >> 16));
+            int32_t val = s0 + (((s1 - s0) * frac) >> 16);
+            if (g_fade_out_idx < TTS_TRIM_FADE_OUT_FRAMES) {
+                val = (val * (int32_t)g_fade_out_idx) >> 6;
+                g_fade_out_idx++;
+            }
+            int16_t sample = (int16_t)val;
             dst[out_frames * 2u] = sample;
             dst[out_frames * 2u + 1u] = sample;
             out_frames++;
@@ -502,9 +669,41 @@ uint32_t hook_tts_wait_eos(uint8_t *tts_ctx) {
     return 6u;
 }
 
-/* ---- Hook 5: Replaces FUN_3015b69a(tts_ctx) (fast per-utterance teardown, no OpenMAX) ---- */
+/* ---- Hook 5: Replaces FUN_3015b69a(tts_ctx) (warm DAC + AUDDEV handle idle hold) ---- */
 __attribute__((used))
 int hook_tts_teardown(uint8_t *tts_ctx) {
+    void *handle = *(void **)(tts_ctx + 0x34);
+
+    if (g_warm_use_audsod) {
+        /* AUDSOD::Stop exits AUDSOD's worker task, so close AUDSOD handle cleanly while
+         * still keeping SYSCNT bit 0x10 (Wolfson DAC / speaker amp) warm across presses! */
+        hook_tts_stop_audctrl(tts_ctx);
+    } else if (g_aborted && handle != NULL) {
+        /* Silence interrupted speech immediately while keeping direct AUDDEV handle warm */
+        AudCtrlStop(handle);
+        drain_audctrl_notify_mbx(handle);
+        reset_ring_slots();
+    }
+
+    /* Hold DAC/amp (SYSCNT bit 0x10) and direct AUDDEV handle warm for up to 1.5 s.
+     * Only return early (keeping warm state) once a message is actually queued in TTS_IN_MBX
+     * so TTSCNT never sleeps in tk_rcv_mbx(..., TMO_FEVR) while holding SYSCNT bit 0x10.
+     */
+    uint32_t hold_start = now_ms();
+    while ((now_ms() - hold_start) < TTS_WARM_HOLD_MS) {
+        if (mbx_has_pending(*DM5_TTS_IN_MBX_ADDR)) {
+            return 0;
+        }
+        if ((fw_get_audio_status() & TTS_COMPETING_STATUS_MASK) != 0u) {
+            break;
+        }
+        if (fw_get_headphone_flag() != g_warm_hp_flag) {
+            break;
+        }
+        tk_dly_tsk(TTS_WARM_POLL_MS);
+    }
+
+    /* Idle window expired (or competing audio / headphone state changed): full teardown */
     hook_tts_stop_audctrl(tts_ctx);
 
     /* Release SYSCNT TTS bit (0x10) when no further speech is queued (exact stock logic) */

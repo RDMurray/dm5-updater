@@ -347,18 +347,18 @@ def build_mod_firmware(
     )
 
     # 7. Low-latency streaming TTS pipeline (replaces OpenMAX full-utterance buffering & long sleeps):
-    #    - 0x3015a014: Shrink broker debounce delay tk_dly_tsk(150) -> tk_dly_tsk(20)
-    #    - FUN_3015b870 -> hook_tts_prepare (AudCtrlRenderStream + upstream callback, skips OMX.NEC.EL.SRC)
-    #    - FUN_3015a34e -> hook_tts_vocalizer_cb (streams 37.5 ms chunks directly to AudCtrl w/ instant abort)
+    #    - 0x3015a014..0x3015a019: NOP out broker debounce `movs r0,#0x96; blx tk_dly_tsk` (150ms -> 0ms)
+    #    - FUN_3015b870 -> hook_tts_prepare (direct AUDDEV @ 100% speed + warm handle reuse)
+    #    - FUN_3015a34e -> hook_tts_vocalizer_cb (leading-silence trim + 20ms/37.5ms streaming + instant abort)
     #    - FUN_3015b6fc -> hook_tts_wait_eos (20 ms cancel poll instead of 600 ms)
-    #    - FUN_3015b69a -> hook_tts_teardown (fast teardown without OpenMAX)
-    #    - FUN_3015a23a -> hook_tts_stop_audctrl (fast stop without hardcoded 50 ms sleep)
+    #    - FUN_3015b69a -> hook_tts_teardown (1.5 s warm DAC + AUDDEV handle idle hold)
+    #    - FUN_3015a23a -> hook_tts_stop_audctrl (fast full teardown without hardcoded 50 ms sleep)
     apply_patch_checked(
         sdram,
         0x3015a014,
-        bytes.fromhex("9620"),
-        bytes.fromhex("1420"),
-        "FUN_30159dc6 TTS debounce delay 150ms -> 20ms",
+        bytes.fromhex("9620d4f72eee"),
+        bytes.fromhex("c046c046c046"),
+        "FUN_30159dc6 TTS debounce delay 150ms -> 0ms (NOP)",
     )
     apply_patch_checked(
         sdram,

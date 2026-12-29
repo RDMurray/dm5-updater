@@ -143,25 +143,69 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertIn("sd_det=1", st_txt)
             self.assertIn("vol=0x3", st_txt)
 
-            # Wait for initial Home speech to settle, then wrap UP to item 7 (Folder Mode)
-            # and verify real dynamic Nuance TTS speech (zero `tts cancel` / `rel err`).
-            time.sleep(2.5)
+            # Wait for initial Home speech to settle (and warm-hold 1.5s to expire), then wrap UP
+            # to item 7 (Folder Mode) and verify direct AUDDEV streaming, silence trim & zero errors.
+            time.sleep(3.0)
             emu.uart.read_all(clear=True)
             emu.audio_drain()
             emu.key_tap("UP", hold_ms=250)
             wav_path = Path(self._tmp.name) / "tts_folder_mode.wav"
-            aud = emu.record_audio_wav(wav_path, seconds=2.5)
+            aud = emu.record_audio_wav(wav_path, seconds=2.0)
             uart_home_up = emu.uart.read_all(clear=True)
             self.assertNotIn("tts cancel", uart_home_up)
             self.assertNotIn("rel err", uart_home_up)
             self.assertGreater(aud["peak"], 1500, "Nuance TTS should speak 'Folder Mode'")
             self.assertGreater(aud["rms"], 50.0)
 
-            # Verify streaming TTS pipeline stats (multiple chunks streamed before Vocalizer finishes)
+            # Verify streaming TTS pipeline stats (direct AUDDEV @ 100%, trim telemetry, clean EOS)
             tts_st = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
             self.assertIn("ttsstats:", tts_st)
+            self.assertIn("direct=1", tts_st)
+            self.assertIn("trim=", tts_st)
             self.assertIn("abort=0", tts_st)
             self.assertNotIn("chunks=0", tts_st)
+
+            # Verify warm DAC + AUDDEV handle lifecycle:
+            # 1) Mid-speech abort reuse across GuideID (opcode 1) -> UTF-16 (opcode 2)
+            emu.key_tap("DOWN", hold_ms=200)
+            time.sleep(0.5)
+            emu.audio_drain()
+            emu.key_tap("UP", hold_ms=200)
+            wav_warm = Path(self._tmp.name) / "tts_folder_mode_warm.wav"
+            aud_warm = emu.record_audio_wav(wav_warm, seconds=1.4)
+            self.assertGreater(aud_warm["peak"], 1500, "Warm-reused TTS should speak clearly")
+            tts_warm = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
+            self.assertIn("warm=1", tts_warm, f"Expected mid-speech warm reuse, got: {tts_warm}")
+            self.assertIn("open=0ms", tts_warm, f"Expected 0ms warm open, got: {tts_warm}")
+            self.assertIn("direct=1", tts_warm)
+            self.assertIn("abort=0", tts_warm)
+
+            # 2) Post-EOS warm-hold reuse: let "Recorder" finish EOS (~0.8s), then tap UP (~1.05s)
+            #    while TTSCNT is inside its 1.5 s warm-idle hold (no slow UART commands in between)
+            emu.key_tap("DOWN", hold_ms=150)
+            time.sleep(1.05)
+            emu.audio_drain()
+            emu.key_tap("UP", hold_ms=150)
+            wav_warm2 = Path(self._tmp.name) / "tts_warm_post_eos.wav"
+            aud_warm2 = emu.record_audio_wav(wav_warm2, seconds=1.4)
+            self.assertGreater(aud_warm2["peak"], 1500, "Post-EOS warm-reused TTS should speak clearly")
+            tts_warm2 = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
+            self.assertIn("warm=1", tts_warm2, f"Expected post-EOS warm handle reuse, got: {tts_warm2}")
+            self.assertIn("open=0ms", tts_warm2, f"Expected 0ms post-EOS warm open, got: {tts_warm2}")
+            self.assertIn("direct=1", tts_warm2)
+            self.assertIn("abort=0", tts_warm2)
+
+            # 3) Idle release after >1.5 s silence: confirm handle & DAC release cleanly (warm=0)
+            time.sleep(2.2)
+            emu.audio_drain()
+            _paced_shell(emu, "fmode speak cold check", wait_s=0.4)
+            wav_cold = Path(self._tmp.name) / "tts_cold_after_idle.wav"
+            aud_cold = emu.record_audio_wav(wav_cold, seconds=1.4)
+            self.assertGreater(aud_cold["peak"], 1500, "Cold TTS after idle release should speak clearly")
+            tts_cold = _paced_shell(emu, "fmode ttsstats", wait_s=0.6)
+            self.assertIn("warm=0", tts_cold, f"Expected idle release (warm=0), got: {tts_cold}")
+            self.assertIn("direct=1", tts_cold)
+            self.assertIn("abort=0", tts_cold)
 
             st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
             self.assertIn("hcur=7", st_txt)

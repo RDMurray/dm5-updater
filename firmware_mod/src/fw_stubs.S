@@ -176,8 +176,8 @@ FW_THUMB_FN TTS_Stop,                 0x302133f8
 FW_THUMB_FN fw_audio_stop_notify,     0x3013545a
 FW_THUMB_FN fw_tts_wait_busy_flag,    0x30159da0
 FW_THUMB_FN fw_get_headphone_flag,    0x301313d0
-FW_THUMB_FN fw_tts_route_audio,       0x301581f8
-FW_THUMB_FN fw_tts_get_volume,        0x301599f0
+FW_THUMB_FN fw_tts_get_vol_level,     0x301581f8
+FW_THUMB_FN fw_tts_vol_from_level,    0x301599f0
 FW_THUMB_FN fw_tts_get_speed,         0x301581c8
 FW_THUMB_FN fw_codec_set_dac_vol,     0x301605a8
 FW_THUMB_FN fw_tts_syscnt_release,    0x3015a22c

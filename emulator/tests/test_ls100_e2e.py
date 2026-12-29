@@ -14,12 +14,15 @@ class TestLS100Boot(unittest.TestCase):
     def boot(self, fw, emmc, append="boot=sram"):
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "uart.log"
-            subprocess.run([QEMU, "-M", "olympus-ls100", "-accel", "tcg,tb-size=256",
+            try:
+                subprocess.run([QEMU, "-M", "olympus-ls100", "-accel", "tcg,tb-size=256",
                             "-display", "none", "-kernel", str(fw),
                             "-drive", f"file={emmc},if=none,id=emmc,format=raw",
                             "-append", append, "-serial", f"file:{log}",
                             "-serial", "null", "-monitor", "none"],
-                           timeout=30, check=False)
+                               timeout=25, check=False)
+            except subprocess.TimeoutExpired:
+                pass  # firmware runs indefinitely; UART log is the evidence
             return log.read_bytes().decode(errors="replace")
 
     def test_stock_and_dualboot_slots(self):

@@ -175,7 +175,7 @@ def cmd_console(args: argparse.Namespace) -> int:
                     "Commands:\n"
                     "  status | regs | pause | resume | reset | stop-vm\n"
                     "  key tap <KEY> [ms] | key down <KEY> | key up <KEY> | key seq <K1,K2,...>\n"
-                    "  switch hold on|off | switch power on|off\n"
+                    "  switch hold|power|headphone|extmic on|off\n"
                     "  screen <out.png> | audio <out.wav> [seconds]\n"
                     "  shell <dm5-shell-cmd> | logs | mmio | mem <hex_addr> [words] | irq <num> [0|1]"
                 )
@@ -269,8 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--ms", type=int, default=200)
     p_key.add_argument("--gap-ms", type=int, default=250)
 
-    p_sw = sub.add_parser("switch", help="Control POWER/HOLD switches")
-    p_sw.add_argument("name", choices=["hold", "power"])
+    p_sw = sub.add_parser("switch", help="Control POWER/HOLD/headphone/ext-mic switches")
+    p_sw.add_argument("name", choices=["hold", "power", "headphone", "extmic"])
     p_sw.add_argument("state", choices=["on", "off"])
 
     p_scr = sub.add_parser("screen", help="Capture LCD framebuffer")

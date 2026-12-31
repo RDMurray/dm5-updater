@@ -67,6 +67,17 @@ class TestLS100DualBoot(unittest.TestCase):
             self.assertEqual(cksum, db.word_checksum32(payload))
             self.assertEqual(info["sha256"], hashlib.sha256(data).hexdigest())
 
+    @unittest.skipUnless(FW_LS100.exists(), "LS-100 v1.40 firmware not available")
+    def test_ls100_explicit_entry_addr_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "t4018_firm_dualboot.bin"
+            info = db.build_dualboot_firmware(
+                FW_LS100, out, device="ls100", entry_addr=0x30000000)
+            self.assertEqual(info["slot2_entry_addr"], "0x30000000")
+            hdr = out.read_bytes()[db.SLOT2_OFFSET:db.SLOT2_OFFSET + 512]
+            entry = struct.unpack_from("<I", hdr, 12)[0]
+            self.assertEqual(entry, 0x30000000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2391,6 +2391,11 @@ static int dm5_unbcd(uint8_t v)
     return ((v >> 4) & 0xF) * 10 + (v & 0xF);
 }
 
+static bool dm5_bcd_valid(uint8_t v)
+{
+    return ((v >> 4) & 0xF) <= 9 && (v & 0xF) <= 9;
+}
+
 static void dm5_r2023_now(DM5State *s, struct tm *tm)
 {
     int64_t elapsed = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
@@ -2445,17 +2450,21 @@ static bool dm5_r2023_stage_valid(DM5State *s, struct tm *tm)
     static const int days_in_month[12] = {
         31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
     };
-    int year = tm->tm_year + 1900;
-    int dim;
-    if (tm->tm_mon < 0 || tm->tm_mon > 11) {
-        return false; /* raw month 0x00 / >0x12: never index the table */
+    int year, dim;
+    (void)s;
+    if (tm->tm_sec < 0 || tm->tm_sec > 59 ||
+        tm->tm_min < 0 || tm->tm_min > 59 ||
+        tm->tm_hour < 0 || tm->tm_hour > 23 ||
+        tm->tm_mon < 0 || tm->tm_mon > 11 ||
+        tm->tm_year < 0) {
+        return false; /* raw invalid BCD / range: never index or wrap */
     }
+    year = tm->tm_year + 1900;
     dim = days_in_month[tm->tm_mon];
     if (tm->tm_mon == 1 &&
         ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
         dim = 29;
     }
-    (void)s;
     return tm->tm_mday >= 1 && tm->tm_mday <= dim;
 }
 
@@ -2489,21 +2498,41 @@ static void dm5_r2023_write(DM5State *s, int reg, uint8_t val)
             continue;
         }
         switch (r) {
-        case 0: tm.tm_sec = dm5_unbcd(v) % 60; break;
-        case 1: tm.tm_min = dm5_unbcd(v) % 60; break;
-        case 2: tm.tm_hour = dm5_unbcd(v) % 24; break;
+        case 0: {
+            int sec = dm5_unbcd(v);
+            tm.tm_sec = (dm5_bcd_valid(v) && sec <= 59) ? sec : -1;
+            break;
+        }
+        case 1: {
+            int min = dm5_unbcd(v);
+            tm.tm_min = (dm5_bcd_valid(v) && min <= 59) ? min : -1;
+            break;
+        }
+        case 2: {
+            int hour = dm5_unbcd(v);
+            tm.tm_hour = (dm5_bcd_valid(v) && hour <= 23) ? hour : -1;
+            break;
+        }
         case 3: break; /* day-of-week follows the date */
-        case 4: tm.tm_mday = 1 + (dm5_unbcd(v) - 1) % 31; break;
+        case 4: {
+            int mday = dm5_unbcd(v);
+            tm.tm_mday = (dm5_bcd_valid(v) && mday >= 1 && mday <= 31)
+                ? mday : -1;
+            break;
+        }
         case 5: {
-            int month = dm5_unbcd(v & 0x1F);
+            uint8_t mv = v & 0x1F;
+            int month = dm5_unbcd(mv);
             /* Reject invalid BCD months outright: (0 - 1) % 12 is -1
              * in C, 13 would silently wrap to January, and malformed
              * BCD 0x0A..0x0C would decode as October..December. */
-            tm.tm_mon = (month >= 1 && month <= 12 &&
-                         (v & 0x0F) <= 9) ? month - 1 : -1;
+            tm.tm_mon = (dm5_bcd_valid(mv) && month >= 1 && month <= 12)
+                ? month - 1 : -1;
             break;
         }
-        default: tm.tm_year = 100 + dm5_unbcd(v); break; /* 20xx */
+        default:
+            tm.tm_year = dm5_bcd_valid(v) ? (100 + dm5_unbcd(v)) : -1;
+            break; /* 20xx */
         }
     }
     if (!dm5_r2023_stage_valid(s, &tm)) {
@@ -3366,6 +3395,8 @@ static void dm5_reset(void *opaque)
         s->rtc_base_host = (int64_t)time(NULL);
         s->rtc_base_virt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         memset(s->rtc_regs, 0, sizeof(s->rtc_regs));
+        memset(s->rtc_stage, 0, sizeof(s->rtc_stage));
+        s->rtc_stage_mask = 0;
     }
     s->key_mask = s->boot_key_mask;
     s->key_release_pending = 0;

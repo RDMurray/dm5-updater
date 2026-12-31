@@ -134,26 +134,84 @@ class TestDM5DualBootE2E(unittest.TestCase):
             self.assertEqual(self._read_sdram_ascii(emu, 0x3004F998, 9), b"Ver 1.510")
             self.assertEqual(self._read_sdram_ascii(emu, 0x301C4824, 9), b"Ver 1.510")
 
-            # Wait for GEAL UI to settle on Clock Setup, then advance to Main Menu via OK,OK
-            time.sleep(7.0)
-            emu.key_sequence(["OK", "OK"], hold_ms=250, gap_ms=2000)
-            time.sleep(2.5)
+            # Wait past the "Please Wait" spinner and "Set Time & Date" splash
+            # until the interactive Time & Date editor (nz ~3000) is on screen.
+            # Spinner/splash frames are <1000 non-black pixels and ignore keys.
+            def _non_black_pixels(rgba: bytes) -> int:
+                return sum(1 for i in range(0, len(rgba), 4) if rgba[i] or rgba[i + 1] or rgba[i + 2])
 
-            with tempfile.TemporaryDirectory() as td:
-                p_before = Path(td) / "before_f1.png"
-                p_after = Path(td) / "after_f1.png"
-                emu.save_screenshot(p_before)
-                emu.key_tap("F1", hold_ms=250)
-                time.sleep(1.5)
-                emu.save_screenshot(p_after)
+            def _frame_diff(a: bytes, b: bytes) -> int:
+                return sum(1 for x, y in zip(a, b) if x != y)
 
-                b1 = Image.open(p_before).convert("RGBA").tobytes()
-                b2 = Image.open(p_after).convert("RGBA").tobytes()
-                diff = sum(1 for a, b in zip(b1, b2) if a != b)
-                self.assertGreater(
-                    diff, 5000,
-                    "Pressing F1 (bit 9, GIO 85/GIO 7) on Main Menu must visibly change the LCD",
-                )
+            def _wait_settled(timeout_s: float = 10.0, interval_s: float = 0.6) -> bytes:
+                deadline = time.monotonic() + timeout_s
+                _, _, prev, _ = emu.screen_raw()
+                while time.monotonic() < deadline:
+                    time.sleep(interval_s)
+                    _, _, cur, _ = emu.screen_raw()
+                    if _non_black_pixels(cur) > 500 and _frame_diff(prev, cur) == 0:
+                        return cur
+                    prev = cur
+                return prev
+
+            ui_deadline = time.monotonic() + 35.0
+            st = {}
+            clock_screen = b""
+            while time.monotonic() < ui_deadline:
+                st = emu.status()
+                log = emu.uart.read_all(clear=False)
+                if st.get("lcd_enabled") and "GEAL START" in log:
+                    _, _, cur, _ = emu.screen_raw()
+                    if _non_black_pixels(cur) > 2000:
+                        clock_screen = cur
+                        break
+                time.sleep(0.4)
+            self.assertTrue(st.get("lcd_enabled"), "Slot-1 OS must bring up LCD")
+            self.assertGreater(
+                _non_black_pixels(clock_screen), 2000,
+                "Slot-1 OS must reach the interactive Time & Date editor",
+            )
+
+            # Confirm Time & Date with OK -> Voice Guide (On/Off, nz ~4993).
+            emu.key_tap("OK", hold_ms=250)
+            vg_deadline = time.monotonic() + 15.0
+            vg_screen = b""
+            while time.monotonic() < vg_deadline:
+                time.sleep(0.4)
+                _, _, cur, _ = emu.screen_raw()
+                if _non_black_pixels(cur) > 4000:
+                    vg_screen = cur
+                    break
+            self.assertGreater(
+                _non_black_pixels(vg_screen), 4000,
+                "OK on Time & Date must reach the Voice Guide selector",
+            )
+            _wait_settled(timeout_s=6.0)
+
+            # Confirm Voice Guide with OK -> Main Menu.
+            emu.key_tap("OK", hold_ms=250)
+            menu_deadline = time.monotonic() + 15.0
+            while time.monotonic() < menu_deadline:
+                time.sleep(0.4)
+                _, _, cur, _ = emu.screen_raw()
+                if _non_black_pixels(cur) > 500 and _frame_diff(vg_screen, cur) > 2000:
+                    break
+            b1 = _wait_settled(timeout_s=10.0)
+
+            # Pressing F1 on Main Menu must visibly change the LCD.
+            emu.key_tap("F1", hold_ms=250)
+            diff = 0
+            f1_deadline = time.monotonic() + 10.0
+            while time.monotonic() < f1_deadline:
+                time.sleep(0.5)
+                _, _, b2, _ = emu.screen_raw()
+                diff = _frame_diff(b1, b2)
+                if diff > 5000:
+                    break
+            self.assertGreater(
+                diff, 5000,
+                "Pressing F1 (bit 9, GIO 85/GIO 7) on Main Menu must visibly change the LCD",
+            )
         finally:
             emu.close(terminate=True)
 

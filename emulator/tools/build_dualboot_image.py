@@ -587,14 +587,14 @@ def build_dualboot_firmware(
     clone_version: str = "1.52",
     clone_banner: str = "110920-02",
     load_addr: int = DEFAULT_LOAD_ADDR,
-    entry_addr: int = DEFAULT_ENTRY_ADDR,
+    entry_addr: Optional[int] = None,
     delay_iters: int = 0x1000,
     default_slot: int = 1,
     device: str = "dm5",
 ) -> dict:
     """Assemble and write the complete combined dual-boot firmware image."""
     dev = _device(device)
-    if entry_addr == DEFAULT_ENTRY_ADDR:
+    if entry_addr is None:
         entry_addr = dev["default_entry_addr"]
     stock_fw = stock_fw_path.read_bytes()
     stock_sha = hashlib.sha256(stock_fw).hexdigest()
@@ -703,7 +703,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--trigger-key", default="F1", help="Key held at power-on to boot alternate slot")
     ap.add_argument("--default-slot", type=int, default=1, choices=(1, 2), help="Slot booted on normal power-on (1=stock, 2=custom)")
     ap.add_argument("--load-addr", type=lambda s: int(s, 0), default=DEFAULT_LOAD_ADDR, help="Slot-2 SDRAM load address")
-    ap.add_argument("--entry-addr", type=lambda s: int(s, 0), default=DEFAULT_ENTRY_ADDR, help="Slot-2 entry address")
+    ap.add_argument("--entry-addr", type=lambda s: int(s, 0), default=None, help="Slot-2 entry address (default: device entry address)")
     ap.add_argument("-o", "--output", type=Path, default=None, help="Output dual-boot firmware .bin path")
     ap.add_argument("--json", action="store_true", help="Print metadata as JSON")
     args = ap.parse_args(argv)

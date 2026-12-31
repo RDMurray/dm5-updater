@@ -587,10 +587,11 @@ static int identify(HANDLE h) {
   if (string(a.data.begin() + 8, a.data.begin() + 15) != "OLYMPUS")
     throw Error("Unexpected SCSI vendor");
   auto b = good(h, {0xe0, 0x0b, 0, 4, 0, 0}, 256, 4);
-  int id = (b.data[0] << 24) | (b.data[1] << 16) | (b.data[2] << 8) | b.data[3];
+  uint32_t id = (uint32_t(b.data[0]) << 24) | (uint32_t(b.data[1]) << 16) |
+                (uint32_t(b.data[2]) << 8) | uint32_t(b.data[3]);
   if (id != 21 && id != 29)
     throw Error("Device is not a DM-5 or LS-100");
-  return id;
+  return (int)id;
 }
 static string parse_firmware_version(const vector<unsigned char> &data) {
   const string text(data.begin(), data.end());
@@ -1015,7 +1016,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       int idx = (int)SendMessageW(deviceBox, CB_GETCURSEL, 0, 0),
           selected = (int)SendMessageW(versionBox, CB_GETCURSEL, 0, 0);
       if (idx < 0 || idx >= (int)devices.size()) {
-        MessageBoxW(hwnd, L"Select a connected DM-5 recorder.", L"DM-5 Updater",
+        MessageBoxW(hwnd, L"Select a connected recorder.", L"DM-5 Updater",
                     MB_OK | MB_ICONINFORMATION);
         break;
       }
@@ -1264,7 +1265,7 @@ static int run_cli(const vector<wstring> &args) {
       string usage =
           "Usage:\n"
           "  DM5Updater.exe                       Launch GUI\n"
-          "  DM5Updater.exe --probe [--json]      Detect connected Olympus DM-5 recorders\n"
+          "  DM5Updater.exe --probe [--json]      Detect connected Olympus recorders\n"
           "  DM5Updater.exe --update [--version 1.51|1.30|ls100-1.40|custom]\n"
           "                          [--firmware FILE] [--allow-custom-image]\n"
           "                          [--device dm5|ls100] [--drive X:] [--json]\n"

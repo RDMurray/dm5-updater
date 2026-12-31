@@ -164,6 +164,25 @@ class TestLS100Boot(unittest.TestCase):
                 self.assertEqual(
                     [rtc_read(4), rtc_read(5), rtc_read(6)],
                     [0x29, 0x03, 0x24])
+                # Invalid day-of-month and time BCD bytes must stage
+                # without wrapping silently (e.g. 0x32 -> 1, 0x60 -> 0).
+                for bad_dom in (0x00, 0x32, 0x0A):
+                    rtc_write(4, bad_dom)
+                    self.assertEqual(rtc_read(4), bad_dom)
+                rtc_write(4, 0x15)
+                self.assertEqual(
+                    [rtc_read(4), rtc_read(5), rtc_read(6)],
+                    [0x15, 0x03, 0x24])
+                rtc_write(0, 0x60)
+                self.assertEqual(rtc_read(0), 0x60)
+                rtc_write(0, 0x30)
+                rtc_write(1, 0x60)
+                self.assertEqual(rtc_read(1), 0x60)
+                rtc_write(1, 0x15)
+                rtc_write(2, 0x24)
+                self.assertEqual(rtc_read(2), 0x24)
+                rtc_write(2, 0x12)
+                self.assertEqual(rtc_read(2), 0x12)
             finally:
                 emu.close(terminate=True)
 

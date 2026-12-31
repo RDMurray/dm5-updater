@@ -71,18 +71,24 @@ int      rb_dsp_process(RbDspState *st, const void *ch1, const void *ch2, uint32
 int         rb_probe_track(const uint16_t *utf16_path, AudioFmt hint_fmt, RbTrackMeta *out);
 const char *rb_codec_name(RbCodecId id);
 uint32_t    rb_probe_mp3_samplerate(const uint16_t *utf16_path);
+uint32_t    rb_probe_wma_duration_ms(const uint16_t *utf16_path);
+uint32_t    rb_probe_audio_duration_ms(const uint16_t *utf16_path, AudioFmt hint_fmt);
 
 /* ---- rb_player.c ---- */
 int      rb_player_start(const uint16_t *utf16_path, AudioFmt hint_fmt);
+int      rb_player_start_at(const uint16_t *utf16_path, AudioFmt hint_fmt, uint32_t start_pos_ms);
 int      rb_player_toggle_pause(void);
 int      rb_player_restart(void);
+int      rb_player_seek_to_ms(uint32_t target_ms);
 int      rb_player_seek_delta_ms(int delta_ms);
 int      rb_player_stop(void);
 int      rb_player_is_active(void);
 int      rb_player_is_paused(void);
 void     rb_player_poll_tick(void);
 uint64_t rb_player_pos_ms(void);
+uint32_t rb_player_duration_ms(void);
 uint32_t rb_player_elapsed_sec(void);
+void     rb_player_set_seek_mode(int active);
 void     rb_player_set_volume(int vol);
 void     rb_player_format_info(char *out, size_t out_sz);
 void     rb_player_format_speech(char *out, size_t out_sz);

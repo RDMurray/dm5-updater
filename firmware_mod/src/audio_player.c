@@ -25,6 +25,7 @@ static int      g_using_rb = 0;
 static AudioFmt g_dsp_fmt = AUDIO_FMT_NONE;
 static uint32_t g_dsp_sr = 44100u;
 static uint32_t g_dsp_hw_sr = 44100u;
+static uint32_t g_dsp_duration_ms = 0u;
 
 static void    *g_play_handle = NULL;
 static int      g_play_mbx = 0;
@@ -91,6 +92,7 @@ static int dsp_play_stop(void) {
     g_play_paused = 0;
     g_elapsed_sec = 0;
     g_cur_pos_ms = 0;
+    g_dsp_duration_ms = 0u;
     dm5_set_led(DM5_LED_PLAY_PIN, 0);
     drain_play_mbx();
 
@@ -114,22 +116,30 @@ static int dsp_play_stop(void) {
     return 0;
 }
 
-static int dsp_play_start(const uint16_t *utf16_path, AudioFmt fmt) {
+static int dsp_play_start_at(const uint16_t *utf16_path, AudioFmt fmt, uint32_t start_pos_ms) {
     /* 1. Silence Voice Guidance before taking DSP/codec ownership */
     fmode_tts_stop();
     ensure_play_mbx();
     drain_play_mbx();
 
-    /* 2. Probe MP3 sample rate so 48 kHz DSP MP3s also get the right hardware clock */
+    /* 2. Probe sample rate & duration so 48 kHz DSP MP3s get the right clock and seek bounds work */
     uint32_t file_sr = 44100u;
+    uint32_t dur_ms = 0u;
     if (fmt == AUDIO_FMT_MP3) {
-        file_sr = rb_probe_mp3_samplerate(utf16_path);
+        RbTrackMeta m;
+        if (rb_probe_track(utf16_path, AUDIO_FMT_MP3, &m) == 0) {
+            if (m.frequency > 0u) file_sr = m.frequency;
+            dur_ms = m.length_ms;
+        }
+    } else if (fmt == AUDIO_FMT_WMA) {
+        dur_ms = rb_probe_wma_duration_ms(utf16_path);
     }
     uint32_t hw_sr = (file_sr == 48000u) ? 48000u : 44100u;
     int clk_mode = (hw_sr == 48000u) ? 0 : 1;
     g_dsp_fmt = fmt;
     g_dsp_sr = file_sr;
     g_dsp_hw_sr = hw_sr;
+    g_dsp_duration_ms = dur_ms;
 
     /* 3. System controller playback lock handshake (mirrors FUN_3013e000) */
     uint32_t flgptn = 0;
@@ -165,6 +175,16 @@ static int dsp_play_start(const uint16_t *utf16_path, AudioFmt fmt) {
     g_elapsed_sec = 0;
     g_cur_pos_ms = 0;
 
+    if (start_pos_ms > 0u) {
+        if (g_dsp_duration_ms > 500u && start_pos_ms >= g_dsp_duration_ms) {
+            start_pos_ms = g_dsp_duration_ms - 500u;
+        }
+        if (AudCtrlSetPosition(g_play_handle, NULL, start_pos_ms, 0u) == 0) {
+            g_cur_pos_ms = (uint64_t)start_pos_ms;
+            g_elapsed_sec = start_pos_ms / 1000u;
+        }
+    }
+
     rc = AudCtrlRun(g_play_handle);
     if (rc != 0) {
         dsp_play_stop();
@@ -181,7 +201,7 @@ static int dsp_play_start(const uint16_t *utf16_path, AudioFmt fmt) {
     return 0;
 }
 
-int fmode_play_start(const uint16_t *utf16_path) {
+int fmode_play_start_at(const uint16_t *utf16_path, uint32_t start_pos_ms) {
     if (!utf16_path || utf16_path[0] == 0) return -1;
 
     fmode_play_stop();
@@ -189,7 +209,7 @@ int fmode_play_start(const uint16_t *utf16_path) {
     AudioFmt fmt = fs_detect_audio_fmt(utf16_path);
     if (should_use_rockbox(fmt)) {
         g_using_rb = 1;
-        int rc = rb_player_start(utf16_path, fmt);
+        int rc = rb_player_start_at(utf16_path, fmt, start_pos_ms);
         if (rc != 0) {
             g_using_rb = 0;
         }
@@ -197,7 +217,11 @@ int fmode_play_start(const uint16_t *utf16_path) {
     }
 
     g_using_rb = 0;
-    return dsp_play_start(utf16_path, fmt);
+    return dsp_play_start_at(utf16_path, fmt, start_pos_ms);
+}
+
+int fmode_play_start(const uint16_t *utf16_path) {
+    return fmode_play_start_at(utf16_path, 0u);
 }
 
 int fmode_play_toggle_pause(void) {
@@ -280,6 +304,22 @@ int fmode_play_restart(void) {
     return rc;
 }
 
+int fmode_play_seek_to_ms(uint32_t target_ms) {
+    if (g_using_rb) {
+        return rb_player_seek_to_ms(target_ms);
+    }
+    if (!g_play_handle) return -1;
+    if (g_dsp_duration_ms > 500u && target_ms >= g_dsp_duration_ms) {
+        target_ms = g_dsp_duration_ms - 500u;
+    }
+    int rc = AudCtrlSetPosition(g_play_handle, NULL, target_ms, 0u);
+    if (rc == 0) {
+        g_cur_pos_ms = (uint64_t)target_ms;
+        g_elapsed_sec = target_ms / 1000u;
+    }
+    return rc;
+}
+
 int fmode_play_seek_delta_ms(int delta_ms) {
     if (g_using_rb) {
         return rb_player_seek_delta_ms(delta_ms);
@@ -288,14 +328,26 @@ int fmode_play_seek_delta_ms(int delta_ms) {
     uint64_t pos_ms = fmode_play_pos_ms();
     int64_t target = (int64_t)pos_ms + (int64_t)delta_ms;
     if (target < 0) target = 0;
-    uint32_t t_lo = (uint32_t)((uint64_t)target & 0xFFFFFFFFu);
-    uint32_t t_hi = (uint32_t)(((uint64_t)target >> 32) & 0xFFFFFFFFu);
-    int rc = AudCtrlSetPosition(g_play_handle, NULL, t_lo, t_hi);
-    if (rc == 0) {
-        g_cur_pos_ms = (uint64_t)target;
-        g_elapsed_sec = (uint32_t)dm5_udiv64(g_cur_pos_ms, 1000u);
+    return fmode_play_seek_to_ms((uint32_t)target);
+}
+
+uint32_t fmode_play_duration_ms(void) {
+    if (g_using_rb) {
+        return rb_player_duration_ms();
     }
-    return rc;
+    return g_dsp_duration_ms;
+}
+
+void fmode_play_set_seek_mode(int active) {
+    if (g_using_rb) {
+        rb_player_set_seek_mode(active);
+    }
+}
+
+uint32_t fmode_play_probe_duration_ms(const uint16_t *utf16_path) {
+    if (!utf16_path || utf16_path[0] == 0) return 0u;
+    AudioFmt fmt = fs_detect_audio_fmt(utf16_path);
+    return rb_probe_audio_duration_ms(utf16_path, fmt);
 }
 
 int fmode_play_stop(void) {
@@ -366,9 +418,10 @@ void fmode_play_format_info(char *out, size_t out_sz) {
                         (g_dsp_fmt == AUDIO_FMT_WMA) ? "WMA" : "DSP";
     update_snprintf(
         out, out_sz,
-        "playinfo: backend=dsp codec=%s sr=%u hw_sr=%u pos_ms=%u active=%d paused=%d",
+        "playinfo: backend=dsp codec=%s sr=%u hw_sr=%u pos_ms=%u dur_ms=%u active=%d paused=%d",
         cname, (unsigned)g_dsp_sr, (unsigned)g_dsp_hw_sr,
-        (unsigned)g_cur_pos_ms, g_play_handle != NULL ? 1 : 0, g_play_paused);
+        (unsigned)g_cur_pos_ms, (unsigned)g_dsp_duration_ms,
+        g_play_handle != NULL ? 1 : 0, g_play_paused);
 }
 
 void fmode_play_format_speech(char *out, size_t out_sz) {

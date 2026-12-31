@@ -138,20 +138,25 @@ void fmode_force_stop_media(void);
 
 /* ---- audio_player.c (Milestone 4) ---- */
 int  fmode_play_start(const uint16_t *utf16_path);
+int  fmode_play_start_at(const uint16_t *utf16_path, uint32_t start_pos_ms);
 int  fmode_play_toggle_pause(void);
 int  fmode_play_restart(void);
+int  fmode_play_seek_to_ms(uint32_t target_ms);
 int  fmode_play_seek_delta_ms(int delta_ms);
 int  fmode_play_stop(void);
 int  fmode_play_is_active(void);
 int  fmode_play_is_paused(void);
 void fmode_play_poll_tick(void);
 uint64_t fmode_play_pos_ms(void);
+uint32_t fmode_play_duration_ms(void);
 uint32_t fmode_play_elapsed_sec(void);
+void fmode_play_set_seek_mode(int active);
 int  fmode_play_get_volume(void);
 void fmode_play_set_volume(int vol);
 void fmode_play_flush_volume(void);
 void fmode_play_format_info(char *out, size_t out_sz);
 void fmode_play_format_speech(char *out, size_t out_sz);
+uint32_t fmode_play_probe_duration_ms(const uint16_t *utf16_path);
 
 /* ---- audio_recorder.c (Milestone 5) ---- */
 int  fmode_rec_start(const uint16_t *dir_w, const char *dir_83, char drive_letter, char *err_msg, size_t err_sz);

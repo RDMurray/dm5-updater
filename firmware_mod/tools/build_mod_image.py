@@ -354,6 +354,7 @@ def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[st
         "hook_pic_on_exit",
         "hook_pic_on_event",
         "hook_pic_on_stage_msg",
+        "hook_key_poll_get_stage",
         "hook_pref_datetime_on_event",
         "hook_pref_play_on_enter",
         "hook_pref_play_on_exit",
@@ -543,6 +544,17 @@ def build_mod_firmware(
         bytes.fromhex("10b5ffb0ffb0ffb08bb0"),
         encode_thumb_to_arm_jump(0x3016f742, syms["hook_audenc_fopen"]),
         "FUN_3016f742 -> hook_audenc_fopen",
+    )
+
+    # 5b. Hook FUN_301a9ea2 @ 0x301a9eb2 (KEYCNT stage-ID check) -> hook_key_poll_get_stage
+    # Returns stock Stage 0x0A (10) during Folder Mode playback so LEFT/RIGHT taps defer to key-up
+    # and holds >= ~500 ms emit 0x11/0x12 repeat/release events instead of immediately skipping tracks.
+    apply_patch_checked(
+        sdram,
+        0x301a9eb2,
+        bytes.fromhex("284660400746274072f045ff"),
+        encode_thumb_to_arm_jump(0x301a9eb2, syms["hook_key_poll_get_stage"]) + bytes.fromhex("c046"),
+        "FUN_301a9ea2 @ 0x301a9eb2 -> hook_key_poll_get_stage",
     )
 
     # 6. Fix stock Olympus v1.51 bug in TTS broker task (FUN_30159dc6 @ 0x30159f6a..0x30159f7a):

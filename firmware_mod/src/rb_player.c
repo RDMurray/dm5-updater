@@ -18,6 +18,7 @@
 #define RB_FLG_STOP               (1u << 1)
 #define RB_FLG_IDLE               (1u << 2)
 #define RB_FLG_RESUMED            (1u << 3)
+#define RB_FLG_SEEK               (1u << 4)
 
 /* T-Kernel wait modes */
 #define TWF_ANDW                  0x00u
@@ -69,7 +70,8 @@ typedef struct {
 
 extern void rb_shim_bind(void *fp, const RbTrackMeta *meta,
                          uint8_t *file_buf, size_t file_buf_cap,
-                         uint8_t *codec_mem, size_t codec_mem_cap);
+                         uint8_t *codec_mem, size_t codec_mem_cap,
+                         uint32_t start_pos_ms);
 extern void rb_shim_unbind(void);
 
 /* Static buffers & state in overlay .bss */
@@ -94,6 +96,7 @@ static volatile int    g_paused = 0;
 static volatile int    g_stop_req = 0;
 static volatile int    g_eof_reached = 0;
 static volatile int    g_seek_pending = 0;
+static volatile int    g_seek_mode = 0;
 static volatile uint32_t g_seek_target_ms = 0;
 static volatile uint32_t g_elapsed_ms = 0;
 static volatile uint32_t g_chunks_pushed = 0;
@@ -142,12 +145,28 @@ static void drain_stream_mbx(void) {
     }
 }
 
-static RbRingSlot *acquire_slot(void) {
+static uint32_t count_in_use_slots(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0; i < RB_RING_SLOTS; i++) {
+        if (g_ring[i].in_use) n++;
+    }
+    return n;
+}
+
+static RbRingSlot *acquire_slot(int allow_seek_abort) {
     for (;;) {
         if (g_stop_req) return NULL;
+        if (allow_seek_abort && g_seek_pending) return NULL;
         if (g_paused) {
             uint32_t ptn = 0;
-            tk_wai_flg(g_worker_flg, RB_FLG_RESUMED | RB_FLG_STOP, TWF_ORW, &ptn, 50);
+            tk_wai_flg(g_worker_flg, RB_FLG_RESUMED | RB_FLG_STOP | RB_FLG_SEEK, TWF_ORW, &ptn, 50);
+            continue;
+        }
+        /* During live audible cue/review, keep only 2 slots (~90 ms) buffered ahead of DAC
+         * so each seek jump reaches the speaker rapidly without AudCtrlStop pops.
+         */
+        if (allow_seek_abort && g_seek_mode && count_in_use_slots() >= 2u) {
+            tk_dly_tsk(5);
             continue;
         }
         RbRingSlot *slot = &g_ring[g_ring_head];
@@ -163,8 +182,8 @@ static int emit_stereo_s16_cb(const int16_t *stereo_pcm, uint32_t frames, void *
     (void)user;
     uint32_t off = 0;
     while (off < frames) {
-        if (g_stop_req) return -1;
-        RbRingSlot *slot = acquire_slot();
+        if (g_stop_req || g_seek_pending) return -1;
+        RbRingSlot *slot = acquire_slot(1);
         if (!slot) return -1;
 
         uint32_t chunk = frames - off;
@@ -191,7 +210,7 @@ static int emit_stereo_s16_cb(const int16_t *stereo_pcm, uint32_t frames, void *
 
 /* ---- Callbacks invoked from rb_codec_shim.c on the worker task ---- */
 int rb_player_emit_pcm(const void *ch1, const void *ch2, int count) {
-    if (g_stop_req || count <= 0) return -1;
+    if (g_stop_req || g_seek_pending || count <= 0) return -1;
     return rb_dsp_process(&g_dsp, ch1, ch2, (uint32_t)count);
 }
 
@@ -217,12 +236,13 @@ long rb_player_get_command(intptr_t *param) {
     }
     while (g_paused && !g_stop_req && !g_seek_pending) {
         uint32_t ptn = 0;
-        tk_wai_flg(g_worker_flg, RB_FLG_RESUMED | RB_FLG_STOP, TWF_ORW, &ptn, 50);
+        tk_wai_flg(g_worker_flg, RB_FLG_RESUMED | RB_FLG_STOP | RB_FLG_SEEK, TWF_ORW, &ptn, 50);
     }
     if (g_stop_req) {
         return RB_CODEC_ACTION_HALT;
     }
     if (g_seek_pending) {
+        tk_clr_flg(g_worker_flg, ~RB_FLG_SEEK);
         uint32_t tgt = g_seek_target_ms;
         g_seek_pending = 0;
         rb_dsp_reset(&g_dsp);
@@ -233,11 +253,13 @@ long rb_player_get_command(intptr_t *param) {
 }
 
 void rb_player_seek_complete(void) {
-    g_elapsed_ms = g_seek_target_ms;
+    /* Every Rockbox codec already reports its actual post-seek position via ci->set_elapsed(). */
 }
 
 void rb_player_set_elapsed(unsigned long ms) {
-    g_elapsed_ms = (uint32_t)ms;
+    if (!g_seek_pending) {
+        g_elapsed_ms = (uint32_t)ms;
+    }
 }
 
 static int run_selected_codec(RbCodecId id) {
@@ -311,7 +333,7 @@ static void rb_worker_task_entry(int stacd, void *exinf) {
 
             if (!g_stop_req) {
                 /* Send tiny silence tail with eos_flag=1 and wait for AudCtrl EOS */
-                RbRingSlot *eos = acquire_slot();
+                RbRingSlot *eos = acquire_slot(0);
                 if (eos && g_stream_hdl) {
                     dm5_memset(eos->pcm, 0, 64u * 4u);
                     dm5_memset(&eos->pkt, 0, sizeof(eos->pkt));
@@ -387,7 +409,7 @@ static void set_codec_clock(uint32_t target_sr) {
     g_hw_sr = target_sr;
 }
 
-int rb_player_start(const uint16_t *utf16_path, AudioFmt hint_fmt) {
+int rb_player_start_at(const uint16_t *utf16_path, AudioFmt hint_fmt, uint32_t start_pos_ms) {
     if (!utf16_path || utf16_path[0] == 0) return -1;
     if (g_active || g_stream_hdl) {
         rb_player_stop();
@@ -399,6 +421,10 @@ int rb_player_start(const uint16_t *utf16_path, AudioFmt hint_fmt) {
     if (rb_probe_track(utf16_path, hint_fmt, &g_meta) != 0 || g_meta.codec_id == RB_CODEC_NONE) {
         update_log_printf("rb_start fail: probe rc=-3\r\n");
         return -3;
+    }
+
+    if (start_pos_ms > 0u && g_meta.length_ms > 0u && start_pos_ms >= g_meta.length_ms) {
+        start_pos_ms = (g_meta.length_ms > 500u) ? (g_meta.length_ms - 500u) : 0u;
     }
 
     /* 2. Allocate read cache & codec scratch pool from 26 MiB cached OS heap */
@@ -494,22 +520,27 @@ int rb_player_start(const uint16_t *utf16_path, AudioFmt hint_fmt) {
     rb_dsp_init(&g_dsp, g_meta.frequency ? g_meta.frequency : target_sr,
                 target_sr, emit_stereo_s16_cb, NULL);
     rb_shim_bind(g_file_fp, &g_meta, g_file_buf, RB_FILE_BUF_BYTES,
-                 g_codec_mem, RB_CODEC_MEM_BYTES);
+                 g_codec_mem, RB_CODEC_MEM_BYTES, start_pos_ms);
 
     g_stop_req = 0;
     g_paused = 0;
     g_eof_reached = 0;
     g_seek_pending = 0;
-    g_seek_target_ms = 0;
-    g_elapsed_ms = 0;
+    g_seek_mode = 0;
+    g_seek_target_ms = start_pos_ms;
+    g_elapsed_ms = start_pos_ms;
     g_chunks_pushed = 0;
     g_active = 1;
 
-    tk_clr_flg(g_worker_flg, ~(RB_FLG_STOP | RB_FLG_IDLE));
+    tk_clr_flg(g_worker_flg, ~(RB_FLG_STOP | RB_FLG_IDLE | RB_FLG_SEEK));
     tk_set_flg(g_worker_flg, RB_FLG_START | RB_FLG_RESUMED);
 
     dm5_set_led(DM5_LED_PLAY_PIN, 1);
     return 0;
+}
+
+int rb_player_start(const uint16_t *utf16_path, AudioFmt hint_fmt) {
+    return rb_player_start_at(utf16_path, hint_fmt, 0u);
 }
 
 int rb_player_toggle_pause(void) {
@@ -532,10 +563,20 @@ int rb_player_toggle_pause(void) {
 }
 
 int rb_player_restart(void) {
+    return rb_player_seek_to_ms(0u);
+}
+
+int rb_player_seek_to_ms(uint32_t target_ms) {
     if (!g_active) return -1;
-    g_seek_target_ms = 0;
+    if (g_meta.length_ms > 0u && target_ms >= g_meta.length_ms) {
+        target_ms = (g_meta.length_ms > 500u) ? (g_meta.length_ms - 500u) : 0u;
+    }
+    g_seek_target_ms = target_ms;
+    g_elapsed_ms = target_ms;
     g_seek_pending = 1;
-    g_elapsed_ms = 0;
+    if (g_worker_flg > 0) {
+        tk_set_flg(g_worker_flg, RB_FLG_SEEK);
+    }
     return 0;
 }
 
@@ -543,9 +584,15 @@ int rb_player_seek_delta_ms(int delta_ms) {
     if (!g_active) return -1;
     int64_t tgt = (int64_t)g_elapsed_ms + (int64_t)delta_ms;
     if (tgt < 0) tgt = 0;
-    g_seek_target_ms = (uint32_t)tgt;
-    g_seek_pending = 1;
-    return 0;
+    return rb_player_seek_to_ms((uint32_t)tgt);
+}
+
+uint32_t rb_player_duration_ms(void) {
+    return g_meta.length_ms;
+}
+
+void rb_player_set_seek_mode(int active) {
+    g_seek_mode = active ? 1 : 0;
 }
 
 void rb_player_set_volume(int vol) {
@@ -560,9 +607,11 @@ void rb_player_set_volume(int vol) {
 int rb_player_stop(void) {
     g_stop_req = 1;
     g_paused = 0;
+    g_seek_pending = 0;
+    g_seek_mode = 0;
 
     if (g_worker_flg > 0) {
-        tk_set_flg(g_worker_flg, RB_FLG_STOP | RB_FLG_RESUMED);
+        tk_set_flg(g_worker_flg, RB_FLG_STOP | RB_FLG_RESUMED | RB_FLG_SEEK);
     }
 
     /* Stop AudCtrl first so any blocked ring-slot acquisition unblocks immediately */
@@ -643,13 +692,14 @@ uint32_t rb_player_elapsed_sec(void) {
 void rb_player_format_info(char *out, size_t out_sz) {
     update_snprintf(
         out, out_sz,
-        "playinfo: backend=rockbox codec=%s sr=%u hw_sr=%u ch=%u bps=%u pos_ms=%u chunks=%u active=%d paused=%d",
+        "playinfo: backend=rockbox codec=%s sr=%u hw_sr=%u ch=%u bps=%u pos_ms=%u dur_ms=%u chunks=%u active=%d paused=%d",
         rb_codec_name(g_meta.codec_id),
         (unsigned)g_meta.frequency,
         (unsigned)g_hw_sr,
         (unsigned)g_meta.channels,
         (unsigned)g_meta.bits_per_sample,
         (unsigned)g_elapsed_ms,
+        (unsigned)g_meta.length_ms,
         (unsigned)g_chunks_pushed,
         g_active,
         g_paused);

@@ -333,6 +333,11 @@ static void shim_pcmbuf_insert(const void *ch1, const void *ch2, int count) {
     }
 }
 
+static void shim_set_elapsed(unsigned long ms) {
+    g_id3_inst.elapsed = ms;
+    rb_player_set_elapsed(ms);
+}
+
 static void shim_panicf(const char *msg, ...) {
     (void)msg;
 }
@@ -340,7 +345,8 @@ static void shim_panicf(const char *msg, ...) {
 /* Initialize global codec_api & mp3entry for a new track */
 void rb_shim_bind(void *fp, const RbTrackMeta *meta,
                   uint8_t *file_buf, size_t file_buf_cap,
-                  uint8_t *codec_mem, size_t codec_mem_cap) {
+                  uint8_t *codec_mem, size_t codec_mem_cap,
+                  uint32_t start_pos_ms) {
     g_file_fp = fp;
     g_file_buf = file_buf;
     g_file_buf_cap = file_buf_cap;
@@ -378,7 +384,7 @@ void rb_shim_bind(void *fp, const RbTrackMeta *meta,
     g_id3_inst.first_frame_offset = meta->first_frame_offset;
     g_id3_inst.layer              = meta->layer;
     g_id3_inst.vbr                = meta->vbr != 0;
-    g_id3_inst.elapsed            = 0;
+    g_id3_inst.elapsed            = start_pos_ms;
     g_id3_inst.offset             = 0;
 
     dm5_memset(&g_ci_inst, 0, sizeof(g_ci_inst));
@@ -387,7 +393,7 @@ void rb_shim_bind(void *fp, const RbTrackMeta *meta,
     g_ci_inst.id3                   = &g_id3_inst;
     g_ci_inst.codec_get_buffer      = shim_codec_get_buffer;
     g_ci_inst.pcmbuf_insert         = shim_pcmbuf_insert;
-    g_ci_inst.set_elapsed           = rb_player_set_elapsed;
+    g_ci_inst.set_elapsed           = shim_set_elapsed;
     g_ci_inst.read_filebuf          = shim_read_filebuf;
     g_ci_inst.request_buffer        = shim_request_buffer;
     g_ci_inst.advance_buffer        = shim_advance_buffer;

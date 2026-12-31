@@ -214,12 +214,30 @@ static int probe_adts_aac(const uint8_t *buf, size_t n, RbTrackMeta *m) {
             uint32_t sr_idx = (buf[i + 2] >> 2) & 0x0Fu;
             uint32_t ch = (((uint32_t)buf[i + 2] & 1u) << 2) | ((uint32_t)buf[i + 3] >> 6);
             if (sr_idx < 13u) {
+                uint32_t sr = k_aac_rates[sr_idx];
+                uint32_t frame_len = (((uint32_t)buf[i + 3] & 3u) << 11) |
+                                     ((uint32_t)buf[i + 4] << 3) |
+                                     ((uint32_t)buf[i + 5] >> 5);
+                uint32_t num_blocks = ((uint32_t)buf[i + 6] & 3u) + 1u;
+                uint32_t br = 128u;
+                if (frame_len >= 7u && frame_len < 8192u && sr > 0u) {
+                    uint32_t est = (uint32_t)dm5_udiv64(
+                        (uint64_t)frame_len * 8ull * (uint64_t)sr,
+                        (uint64_t)(num_blocks * 1024u) * 1000ull);
+                    if (est >= 16u && est <= 512u) {
+                        br = est;
+                    }
+                }
                 m->codec_id           = RB_CODEC_AAC_RAW;
-                m->frequency          = k_aac_rates[sr_idx];
+                m->frequency          = sr;
                 m->channels           = ch ? ch : 2u;
                 m->bits_per_sample    = 16;
                 m->first_frame_offset = (uint32_t)i;
-                m->bitrate_kbps       = 128;
+                m->bitrate_kbps       = br;
+                uint32_t data_len = (m->filesize > m->first_frame_offset)
+                                        ? (m->filesize - m->first_frame_offset)
+                                        : m->filesize;
+                m->length_ms = (uint32_t)dm5_udiv64((uint64_t)data_len * 8ull, (uint64_t)br);
                 return 0;
             }
         }
@@ -392,6 +410,66 @@ uint32_t rb_probe_mp3_samplerate(const uint16_t *utf16_path) {
         return m.frequency;
     }
     return 44100u;
+}
+
+static int guid_eq(const uint8_t *a, const uint8_t *b) {
+    for (int i = 0; i < 16; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+/* Parse ASF Header -> File Properties Object to extract WMA play duration in ms */
+uint32_t rb_probe_wma_duration_ms(const uint16_t *utf16_path) {
+    static const uint8_t k_asf_hdr_guid[16] = {
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+        0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C
+    };
+    static const uint8_t k_asf_file_prop_guid[16] = {
+        0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11,
+        0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65
+    };
+    if (!utf16_path || utf16_path[0] == 0) return 0u;
+
+    dm5_utf16_copy(g_probe_path_w, FMODE_MAX_PATH, utf16_path);
+    dm5_path_slashes_to_backslashes(g_probe_path_w);
+    static const uint16_t mode_rb[] = { 'r', 'b', 0 };
+    void *fp = firmware_wfopen(g_probe_path_w, mode_rb);
+    if (!fp) return 0u;
+
+    size_t n = firmware_fread(g_probe_buf, 1, sizeof(g_probe_buf), fp);
+    firmware_fclose(fp);
+    if (n < 30u || !guid_eq(g_probe_buf, k_asf_hdr_guid)) return 0u;
+
+    size_t pos = 30u;
+    while (pos + 24u <= n) {
+        uint64_t obj_sz = (uint64_t)rd_u32_le(g_probe_buf + pos + 16u) |
+                          ((uint64_t)rd_u32_le(g_probe_buf + pos + 20u) << 32);
+        if (obj_sz < 24ull || obj_sz > (uint64_t)(n - pos)) break;
+        if (guid_eq(g_probe_buf + pos, k_asf_file_prop_guid) && obj_sz >= 88ull) {
+            uint64_t play_100ns = (uint64_t)rd_u32_le(g_probe_buf + pos + 64u) |
+                                  ((uint64_t)rd_u32_le(g_probe_buf + pos + 68u) << 32);
+            uint64_t preroll_ms = (uint64_t)rd_u32_le(g_probe_buf + pos + 80u) |
+                                  ((uint64_t)rd_u32_le(g_probe_buf + pos + 84u) << 32);
+            uint64_t dur_ms = dm5_udiv64(play_100ns, 10000ull);
+            if (dur_ms > preroll_ms) dur_ms -= preroll_ms;
+            return (dur_ms > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)dur_ms;
+        }
+        pos += (size_t)obj_sz;
+    }
+    return 0u;
+}
+
+uint32_t rb_probe_audio_duration_ms(const uint16_t *utf16_path, AudioFmt hint_fmt) {
+    if (!utf16_path || utf16_path[0] == 0) return 0u;
+    if (hint_fmt == AUDIO_FMT_WMA) {
+        return rb_probe_wma_duration_ms(utf16_path);
+    }
+    RbTrackMeta m;
+    if (rb_probe_track(utf16_path, hint_fmt, &m) == 0) {
+        return m.length_ms;
+    }
+    return 0u;
 }
 
 int rb_probe_track(const uint16_t *utf16_path, AudioFmt hint_fmt, RbTrackMeta *out) {

@@ -858,6 +858,239 @@ class TestFolderModeE2E(unittest.TestCase):
         finally:
             emu.close(terminate=True)
 
+    def test_04_playback_hold_left_right_seeking(self):
+        """Verify hold LEFT/RIGHT seeking in Folder Mode playback:
+        - Short tap RIGHT/LEFT preserves CD-player next/restart/prev track switching.
+        - Hold RIGHT/LEFT while playing performs live audible cue/review (pitch & pos_ms verify).
+        - Hold RIGHT past end advances to next track at 0:00; hold LEFT past 0:00 rewinds to end of previous track.
+        - Hold LEFT at start of first track clamps at 0:00 without wrapping.
+        - Hold RIGHT/LEFT while paused silently scrubs and commits seek on release.
+        - Works across WAV, FLAC, Ogg Vorbis, Opus, M4A AAC, Rockbox MP3, and DSP MP3.
+        """
+        td = Path(self._tmp.name)
+        sd_seek = td / "sd_seek.img"
+        fixtures = sd_builder.make_seek_test_fixtures(half_dur_s=8.0)  # 16s two-tone tracks (0..8s lo, 8..16s hi)
+        sd_builder.build_sd_image(sd_seek, size_mib=64, files=fixtures)
+
+        def _parse_playinfo(txt: str) -> dict[str, str]:
+            kv: dict[str, str] = {}
+            for m in re.finditer(r"(\w+)=([^\s]+)", txt):
+                kv[m.group(1)] = m.group(2)
+            return kv
+
+        def _hold_key(emu_obj: DM5Emulator, key: str, hold_s: float) -> None:
+            emu_obj.key_event(key, True)
+            time.sleep(hold_s)
+            emu_obj.key_event(key, False)
+
+        emu = DM5Emulator(qmp_port=self.qmp_port + 30, uart_port=self.uart_port + 30, ctl_port=self.ctl_port + 30)
+        try:
+            emu.launch(
+                fw_path=self.mod_fw,
+                emmc_path=self.emmc_img,
+                sd_path=sd_seek,
+                boot_mode="sram",
+                boot_key=None,
+                wait_ready_s=25.0,
+            )
+            deadline = time.monotonic() + 65.0
+            banner = ""
+            while time.monotonic() < deadline:
+                banner = emu.uart.read_all(clear=False)
+                st = emu.status()
+                if "110920-FM" in banner and st.get("mmu") and st.get("ticks", 0) > 6500:
+                    break
+                time.sleep(0.3)
+            self.assertIn("110920-FM", banner)
+            time.sleep(1.5)
+
+            # Advance through first-boot wizards to Main Menu
+            deadline = time.monotonic() + 45.0
+            st_txt = ""
+            while time.monotonic() < deadline:
+                st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
+                if "home=1" in st_txt:
+                    break
+                emu.key_tap("OK", hold_ms=250)
+                time.sleep(1.8)
+            self.assertIn("home=1", st_txt)
+            self.assertIn("sd_det=1", st_txt)
+
+            # Enter Folder Mode -> SD Card (D:) -> SeekTest/
+            time.sleep(1.0)
+            emu.key_tap("UP", hold_ms=200)  # 0 -> 7 (Folder Mode)
+            time.sleep(0.6)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+            emu.key_tap("DOWN", hold_ms=200)  # SD Card (D:)
+            time.sleep(0.5)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(1.0)
+
+            ui_d = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            m_st = re.search(r"\[(\d+)\][*\s]+SeekTest", ui_d)
+            self.assertIsNotNone(m_st, f"SeekTest missing from D: listing:\n{ui_d}")
+            for _ in range(int(m_st.group(1))):
+                emu.key_tap("DOWN", hold_ms=150)
+                time.sleep(0.25)
+            emu.key_tap("OK", hold_ms=250)  # Enter D:/SeekTest
+            time.sleep(1.0)
+
+            # Start Track 0: 01_wav_44k.wav (0..8s = 440 Hz, 8..16s = 880 Hz)
+            _drain_all_audio(emu)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.7)
+            pi0 = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi0.get("codec"), "WAV", f"Expected Track 0 WAV: {pi0}")
+            self.assertGreaterEqual(int(pi0.get("dur_ms", "0")), 15500, f"Expected ~16s dur_ms: {pi0}")
+            _drain_all_audio(emu)
+            hz0, pk0, d0 = _measure_tone_hz(
+                Path(emu.record_audio_wav(td / "seek_01_start.wav", seconds=0.6)["path"]), 44100
+            )
+            self.assertGreater(pk0, 2500, d0)
+            self.assertAlmostEqual(hz0, 440.0, delta=25.0, msg=f"Start of WAV should be 440 Hz: {hz0} ({d0})")
+
+            # 1) Hold RIGHT ~2.0s -> jumps forward (~8-10s) into 880 Hz second half!
+            _hold_key(emu, "RIGHT", 2.0)
+            time.sleep(0.45)
+            pi_ff = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_ff.get("codec"), "WAV", f"Should still be on Track 0 WAV: {pi_ff}")
+            self.assertGreaterEqual(int(pi_ff.get("pos_ms", "0")), 8000, f"Expected pos_ms >= 8000 after FF: {pi_ff}")
+            _drain_all_audio(emu)
+            hz_ff, pk_ff, d_ff = _measure_tone_hz(
+                Path(emu.record_audio_wav(td / "seek_02_ff.wav", seconds=0.6)["path"]), 44100
+            )
+            self.assertGreater(pk_ff, 2500, d_ff)
+            self.assertAlmostEqual(hz_ff, 880.0, delta=40.0, msg=f"After FF should hear 880 Hz: {hz_ff} ({d_ff}, {pi_ff})")
+
+            # 2) Hold LEFT ~2.0s -> rewinds back into 440 Hz first half!
+            _hold_key(emu, "LEFT", 2.0)
+            time.sleep(0.45)
+            pi_rew = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_rew.get("codec"), "WAV", f"Should still be on Track 0 WAV: {pi_rew}")
+            self.assertLess(int(pi_rew.get("pos_ms", "99999")), 7500, f"Expected pos_ms < 7500 after REW: {pi_rew}")
+            _drain_all_audio(emu)
+            hz_rew, pk_rew, d_rew = _measure_tone_hz(
+                Path(emu.record_audio_wav(td / "seek_03_rew.wav", seconds=0.6)["path"]), 44100
+            )
+            self.assertGreater(pk_rew, 2500, d_rew)
+            self.assertAlmostEqual(hz_rew, 440.0, delta=25.0, msg=f"After REW should hear 440 Hz: {hz_rew} ({d_rew}, {pi_rew})")
+
+            # 3) Hold LEFT past 0:00 on Track 0 (first track) -> clamps at 0:00 without wrapping to Track 5!
+            _hold_key(emu, "LEFT", 2.2)
+            time.sleep(0.35)
+            pi_clamp = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_clamp.get("codec"), "WAV", f"First track REW must clamp, not wrap: {pi_clamp}")
+            self.assertLess(int(pi_clamp.get("pos_ms", "99999")), 2500, f"Expected clamped near 0:00: {pi_clamp}")
+
+            # 4) Short tap RIGHT (< 500 ms) -> skips directly to Track 1 (02_flac_48k.flac)!
+            emu.key_tap("RIGHT", hold_ms=180)
+            time.sleep(0.7)
+            pi_t1 = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_t1.get("codec"), "FLAC", f"Short tap RIGHT must switch to Track 1 FLAC: {pi_t1}")
+
+            # 5) Hold LEFT past 0:00 on Track 1 (FLAC) -> CD-player cross-track rewind to END of Track 0 (WAV, 880 Hz)!
+            _hold_key(emu, "LEFT", 1.35)
+            time.sleep(0.45)
+            pi_xrew = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_xrew.get("codec"), "WAV", f"REW past 0:00 on Track 1 must enter Track 0 WAV: {pi_xrew}")
+            self.assertGreaterEqual(int(pi_xrew.get("pos_ms", "0")), 8000, f"Cross-track REW must land near end of Track 0: {pi_xrew}")
+            _drain_all_audio(emu)
+            hz_xrew, pk_xrew, d_xrew = _measure_tone_hz(
+                Path(emu.record_audio_wav(td / "seek_04_xrew_wav_tail.wav", seconds=0.6)["path"]), 44100
+            )
+            self.assertGreater(pk_xrew, 2500, d_xrew)
+            self.assertAlmostEqual(hz_xrew, 880.0, delta=40.0, msg=f"Track 0 tail should be 880 Hz: {hz_xrew} ({d_xrew}, {pi_xrew})")
+
+            # 6) Hold RIGHT past end of Track 0 (already in tail!) -> CD-player cross-track FF to start of Track 1 (FLAC, 523 Hz)!
+            _hold_key(emu, "RIGHT", 2.0)
+            time.sleep(0.55)
+            pi_xff = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_xff.get("codec"), "FLAC", f"FF past end of Track 0 must enter Track 1 FLAC: {pi_xff}")
+            self.assertLess(int(pi_xff.get("pos_ms", "99999")), 7500, f"Cross-track FF should enter start of Track 1: {pi_xff}")
+            _drain_all_audio(emu)
+            hz_xff, pk_xff, d_xff = _measure_tone_hz(
+                Path(emu.record_audio_wav(td / "seek_05_xff_flac_head.wav", seconds=0.6)["path"]), 48000
+            )
+            self.assertGreater(pk_xff, 2500, d_xff)
+            self.assertAlmostEqual(hz_xff, 523.0, delta=30.0, msg=f"Track 1 head should be 523 Hz: {hz_xff} ({d_xff}, {pi_xff})")
+
+            # 7) Paused silent scrub on Track 1 (FLAC): Pause -> Hold RIGHT into 1046 Hz half -> Resume -> verify 1046 Hz!
+            emu.key_tap("OK", hold_ms=200)  # Pause
+            time.sleep(0.4)
+            self.assertEqual(_parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.4)).get("paused"), "1")
+            _hold_key(emu, "RIGHT", 1.15)  # ~0.65s past 500ms hold = ~6-7 scrub steps * 1s (+ ~3s already played -> ~9-10s)
+            time.sleep(0.4)
+            pi_pff = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_pff.get("paused"), "1", f"Must stay paused after paused scrub: {pi_pff}")
+            self.assertEqual(pi_pff.get("codec"), "FLAC", f"Should stay on Track 1 FLAC: {pi_pff}")
+            self.assertGreaterEqual(int(pi_pff.get("pos_ms", "0")), 8000, f"Paused scrub must advance pos_ms >= 8000: {pi_pff}")
+
+            emu.key_tap("OK", hold_ms=200)  # Resume from scrubbed position!
+            time.sleep(0.45)
+            _drain_all_audio(emu)
+            hz_pres, pk_pres, d_pres = _measure_tone_hz(
+                Path(emu.record_audio_wav(td / "seek_06_paused_resume_flac.wav", seconds=0.6)["path"]), 48000
+            )
+            self.assertGreater(pk_pres, 2500, d_pres)
+            self.assertAlmostEqual(hz_pres, 1046.0, delta=50.0, msg=f"Resumed FLAC should hear 1046 Hz: {hz_pres} ({d_pres}, {pi_pff})")
+
+            # 8) Multi-format seek sweep across Ogg Vorbis, Opus, M4A AAC, and Rockbox MP3
+            _paced_shell(emu, "fmode mp3dec rockbox", wait_s=0.4)
+            codec_sweep = [
+                ("Ogg", 44100, 587.0, 1175.0),
+                ("Opus", 48000, 659.0, 1318.0),
+                ("AAC", 44100, 698.0, 1397.0),
+                ("MP3", 48000, 440.0, 880.0),
+            ]
+            for exp_codec, hw_sr, f_lo, f_hi in codec_sweep:
+                emu.key_tap("RIGHT", hold_ms=180)
+                time.sleep(0.75)
+                pi_s = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+                self.assertIn(exp_codec, pi_s.get("codec", ""), f"Expected {exp_codec}, got {pi_s}")
+                _hold_key(emu, "RIGHT", 2.0)
+                time.sleep(0.5)
+                pi_f = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+                self.assertIn(exp_codec, pi_f.get("codec", ""), f"Still {exp_codec} after FF: {pi_f}")
+                self.assertGreaterEqual(int(pi_f.get("pos_ms", "0")), 8000, f"{exp_codec} FF pos_ms < 8000: {pi_f}")
+                _drain_all_audio(emu)
+                hz_f, pk_f, d_f = _measure_tone_hz(
+                    Path(emu.record_audio_wav(td / f"seek_{exp_codec}_ff.wav", seconds=0.6)["path"]), hw_sr
+                )
+                self.assertGreater(pk_f, 2500, f"{exp_codec} FF audio too quiet: {d_f} {pi_f}")
+                self.assertAlmostEqual(hz_f, f_hi, delta=f_hi * 0.06, msg=f"{exp_codec} FF pitch: {hz_f} vs {f_hi} ({d_f})")
+
+                _hold_key(emu, "LEFT", 2.0)
+                time.sleep(0.5)
+                pi_b = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+                self.assertIn(exp_codec, pi_b.get("codec", ""), f"Still {exp_codec} after REW: {pi_b}")
+                self.assertLess(int(pi_b.get("pos_ms", "99999")), 7600, f"{exp_codec} REW pos_ms >= 7600: {pi_b}")
+                _drain_all_audio(emu)
+                hz_b, pk_b, d_b = _measure_tone_hz(
+                    Path(emu.record_audio_wav(td / f"seek_{exp_codec}_rew.wav", seconds=0.6)["path"]), hw_sr
+                )
+                self.assertGreater(pk_b, 2500, f"{exp_codec} REW audio too quiet: {d_b} {pi_b}")
+                self.assertAlmostEqual(hz_b, f_lo, delta=f_lo * 0.06, msg=f"{exp_codec} REW pitch: {hz_b} vs {f_lo} ({d_b})")
+
+            # 9) Verify DSP MP3 seek (AudCtrlSetPosition) on the same 06_mp3_48k.mp3 track
+            emu.key_tap("STOP", hold_ms=200)
+            time.sleep(0.5)
+            _paced_shell(emu, "fmode mp3dec dsp", wait_s=0.4)
+            emu.key_tap("OK", hold_ms=250)  # Restart 06_mp3_48k.mp3 on DSP backend
+            time.sleep(0.6)
+            pi_dsp0 = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_dsp0.get("backend"), "dsp", f"Expected DSP MP3: {pi_dsp0}")
+            self.assertGreaterEqual(int(pi_dsp0.get("dur_ms", "0")), 15000, f"Expected DSP MP3 dur_ms: {pi_dsp0}")
+            _hold_key(emu, "RIGHT", 1.7)
+            time.sleep(0.5)
+            pi_dsp_ff = _parse_playinfo(_paced_shell(emu, "fmode playinfo", wait_s=0.5))
+            self.assertEqual(pi_dsp_ff.get("backend"), "dsp")
+            self.assertEqual(pi_dsp_ff.get("active"), "1", f"DSP MP3 should stay active after seek: {pi_dsp_ff}")
+            emu.key_tap("STOP", hold_ms=200)
+            time.sleep(0.5)
+        finally:
+            emu.close(terminate=True)
+
 
 if __name__ == "__main__":
     unittest.main()

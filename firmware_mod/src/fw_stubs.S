@@ -225,3 +225,24 @@ FW_THUMB_FN fw_tts_vol_from_level,    0x301599f0
 FW_THUMB_FN fw_tts_get_speed,         0x301581c8
 FW_THUMB_FN fw_codec_set_dac_vol,     0x301605a8
 FW_THUMB_FN fw_tts_syscnt_release,    0x3015a22c
+
+/* ---- Key Scanner Stage-ID Hook Trampoline (FUN_301a9ea2 @ 0x301a9eb2) ----
+ * Replaces the 12-byte Thumb-1 sequence:
+ *   0x301a9eb2: mov r0, r5; eors r0, r4; mov r7, r0; ands r7, r4; bl FUN_3021cd48
+ * Calls C helper fmode_key_poll_stage_id() (returning 10 for Folder Mode playback so
+ * LEFT/RIGHT taps defer until release and holds emit 0x11/0x12), then resumes at 0x301a9ebe.
+ * Stack remains 8-byte aligned (FUN_301a9ea2 pushes 6 regs; we push 4 regs).
+ */
+    .section .text.hook_key_poll_get_stage, "ax", %progbits
+    .arm
+    .align 2
+    .global hook_key_poll_get_stage
+    .type hook_key_poll_get_stage, %function
+hook_key_poll_get_stage:
+    eor r7, r5, r4
+    and r7, r7, r4
+    push {r1-r3, lr}
+    bl fmode_key_poll_stage_id
+    pop {r1-r3, lr}
+    ldr pc, [pc, #-4]
+    .word 0x301a9ebf

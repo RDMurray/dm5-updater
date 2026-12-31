@@ -55,6 +55,8 @@
 #define DM5_KEY_MENU              0x0D
 #define DM5_KEY_UP_REP            0x0F
 #define DM5_KEY_DOWN_REP          0x10
+#define DM5_KEY_LEFT_REP          0x11
+#define DM5_KEY_RIGHT_REP         0x12
 #define DM5_EV_SD_CHANGED_1       0x39
 #define DM5_EV_SD_CHANGED_2       0x3B
 

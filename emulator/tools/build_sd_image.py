@@ -107,6 +107,68 @@ def make_multiformat_fixtures(duration_s: float = 2.5) -> Dict[str, bytes]:
     return out
 
 
+def _ffmpeg_two_tone(
+    ffmpeg_bin: str,
+    tmp_dir: Path,
+    filename: str,
+    freq1_hz: float,
+    freq2_hz: float,
+    sr: int,
+    channels: int,
+    half_dur_s: float,
+    extra_args: list[str],
+) -> bytes:
+    out_file = tmp_dir / filename
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency={freq1_hz}:sample_rate={sr}:duration={half_dur_s}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency={freq2_hz}:sample_rate={sr}:duration={half_dur_s}",
+        "-filter_complex",
+        "[0:a][1:a]concat=n=2:v=0:a=1,volume=4.0[out]",
+        "-map",
+        "[out]",
+        "-ac",
+        str(channels),
+        *extra_args,
+        str(out_file),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_file.read_bytes()
+
+
+def make_seek_test_fixtures(half_dur_s: float = 6.0) -> Dict[str, bytes]:
+    """Generate two-tone audio tracks (0..half_dur=f1, half_dur..2*half_dur=f2) for seek E2E tests."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg is required on PATH to generate seek test fixtures")
+
+    specs = [
+        ("01_wav_44k.wav",    440.0,  880.0, 44100, 2, ["-c:a", "pcm_s16le"]),
+        ("02_flac_48k.flac",  523.0, 1046.0, 48000, 2, ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]),
+        ("03_vorbis_44k.ogg", 587.0, 1175.0, 44100, 2, ["-c:a", "libvorbis", "-q:a", "4"]),
+        ("04_opus_48k.opus",  659.0, 1318.0, 48000, 2, ["-c:a", "libopus", "-b:a", "96k"]),
+        ("05_aac_44k.m4a",    698.0, 1397.0, 44100, 2, ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]),
+        ("06_mp3_48k.mp3",    440.0,  880.0, 48000, 2, ["-c:a", "libmp3lame", "-b:a", "128k"]),
+    ]
+
+    out: Dict[str, bytes] = {}
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        for fname, f1, f2, sr, ch, args in specs:
+            out[f"SeekTest/{fname}"] = _ffmpeg_two_tone(ffmpeg_bin, td_path, fname, f1, f2, sr, ch, half_dur_s, args)
+    return out
+
+
 def build_sd_image(
     output_path: Path,
     size_mib: int = 64,

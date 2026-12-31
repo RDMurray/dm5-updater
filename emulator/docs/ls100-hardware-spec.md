@@ -75,6 +75,7 @@ verified independently in the LS-100 binary.
   keys; menus render.
 - USB: MSC + audio class + HID, host mode, charging 400/700 mA.
   VID 0x07b4; **PID unknown** (needs `lsusb` on hardware).
+  `SBProc` logs `VBUS_DET IN!!` / `VBUS_DET OUT!!` / `ID_GND_IMM` / `ID_FLOAT_IMM`, confirming `SBPRC` reports VBUS/ID transitions. Like DM-5, `0xCC010000` is mapped Device (`0xCC000416`) and stock code clears `0xCC01E200..0xCC01E214` beside `AINT` (`0xC0020000`). The standalone ThreadX OS and QEMU `em1d_udc` model keep `EM1D_USB_UDC_BASE` (`0xCC010000`) and `EM1D_IRQ_USB_UDC` (16) configurable for physical hardware verification.
 - RTC: Ricoh R2023 (high confidence), I2C1 slave 0x32, 4-bit register
   pointer in high nibble, regs 0–6 BCD time, reg 0xF bit1 validity.
   Battery LI-50B (published).

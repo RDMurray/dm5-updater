@@ -1,0 +1,5 @@
+#ifndef EM1D_CSTDIO
+#define EM1D_CSTDIO
+#include <stdio.h>
+namespace std { using ::vsnprintf; using ::snprintf; }
+#endif

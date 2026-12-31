@@ -339,6 +339,55 @@ typedef struct DM5State {
     uint32_t spi_rx[3];
     GHashTable *spi_regs;
 
+    /* EM1-D512 USB 2.0 UDC (0xCC010000, nbu2ss) + virtual CDC-ACM host (serial2) */
+    CharBackend usb_chr;
+    bool usb_chr_connected;
+    QEMUTimer *udc_timer;
+    uint32_t udc_ctrl;
+    uint32_t udc_status;
+    uint32_t udc_addr;
+    uint32_t udc_int_sta;
+    uint32_t udc_int_ena;
+    uint32_t udc_setup0;
+    uint32_t udc_setup1;
+    uint32_t udc_ep0_ctrl;
+    uint32_t udc_ep0_sta;
+    uint32_t udc_ep0_iena;
+    uint32_t udc_ep0_len;
+    uint8_t  udc_ep0_tx[512];
+    uint32_t udc_ep0_tx_len;
+    uint8_t  udc_ep0_rx[512];
+    uint32_t udc_ep0_rx_len;
+    uint32_t udc_ep0_rx_pos;
+    uint32_t udc_epn_ctrl[4];
+    uint32_t udc_epn_sta[4];
+    uint32_t udc_epn_iena[4];
+    uint32_t udc_epn_mps[4];
+    uint32_t udc_epn_len[4];
+    uint8_t  udc_epn_tx[4][1024];
+    uint32_t udc_epn_tx_len[4];
+    uint8_t  udc_epn_rx[4][1024];
+    uint32_t udc_epn_rx_len[4];
+    uint32_t udc_epn_rx_pos[4];
+    /* Host-to-device bulk ring fed by serial2 */
+    uint8_t  udc_h2d_ring[4096];
+    uint32_t udc_h2d_head;
+    uint32_t udc_h2d_tail;
+    /* Virtual CDC-ACM host state */
+    bool     udc_vbus;
+    bool     udc_dtr;
+    bool     udc_dtr_dirty;
+    bool     udc_configured;
+    bool     udc_waiting_rsp;
+    int      udc_host_state;
+    uint16_t udc_desc_vid;
+    uint16_t udc_desc_pid;
+    uint16_t udc_cfg_total;
+    uint8_t  udc_ep0_collect[512];
+    uint32_t udc_ep0_collect_len;
+    uint32_t udc_ep0_expect_len;
+    uint32_t udc_enum_step_count;
+
     /* Boot options */
     uint32_t entry_pc;
     bool boot_sram;
@@ -2941,8 +2990,443 @@ static uint64_t dm5_ab0_cs2_read(void *o, hwaddr off, unsigned sz) { return dm5_
 static void dm5_ab0_cs2_write(void *o, hwaddr off, uint64_t v, unsigned sz) { dm5_generic_write(o, off, v, sz, 0x20000000U); }
 static uint64_t dm5_ab0_cfg_read(void *o, hwaddr off, unsigned sz) { return dm5_generic_read(o, off, sz, 0x2FFF0000U); }
 static void dm5_ab0_cfg_write(void *o, hwaddr off, uint64_t v, unsigned sz) { dm5_generic_write(o, off, v, sz, 0x2FFF0000U); }
-static uint64_t dm5_usb_read(void *o, hwaddr off, unsigned sz) { return dm5_generic_read(o, off, sz, 0xCC000000U); }
-static void dm5_usb_write(void *o, hwaddr off, uint64_t v, unsigned sz) { dm5_generic_write(o, off, v, sz, 0xCC000000U); }
+/* -------------------- EM1-D512 USB 2.0 UDC (0xCC010000, nbu2ss) -------------------- */
+
+#define EM1D_UDC_BASE       0xCC010000U
+#define EM1D_UDC_IRQ        16
+
+#define UDC_CTRL_BASE_EN    (1U << 0)
+#define UDC_CTRL_SOFTRST    (1U << 1)
+#define UDC_CTRL_CONNECTB   (1U << 2)
+
+#define UDC_STA_VBUS        (1U << 0)
+#define UDC_STA_SPEED_HS    (1U << 1)
+
+#define UDC_INT_VBUS        (1U << 0)
+#define UDC_INT_BUS_RESET   (1U << 1)
+#define UDC_INT_SETUP_DATA  (1U << 4)
+#define UDC_INT_EP0_IN      (1U << 5)
+#define UDC_INT_EP0_OUT     (1U << 6)
+#define UDC_INT_EPN_BIT(n)  (1U << (8U + (uint32_t)(n)))
+
+#define UDC_EP0_SEND_ZLP    (1U << 6)
+#define UDC_EP0_STA_SETUP   (1U << 0)
+#define UDC_EP0_STA_IN_END  (1U << 1)
+
+#define UDC_EPN_EN          (1U << 0)
+#define UDC_EPN_DIR_IN      (1U << 1)
+#define UDC_EPN_CLR_FIFO    (1U << 5)
+#define UDC_EPN_SEND_ZLP    (1U << 6)
+#define UDC_EPN_START_TX    (1U << 7)
+#define UDC_EPN_STA_IN_END  (1U << 0)
+#define UDC_EPN_STA_OUT_RDY (1U << 1)
+
+enum {
+    UDC_HOST_IDLE = 0,
+    UDC_HOST_RESET,
+    UDC_HOST_GET_DEV,
+    UDC_HOST_SET_ADDR,
+    UDC_HOST_GET_CFG9,
+    UDC_HOST_GET_CFG_FULL,
+    UDC_HOST_SET_CFG,
+    UDC_HOST_SET_DTR,
+    UDC_HOST_READY,
+};
+
+static void dm5_udc_update_irq(DM5State *s)
+{
+    bool pending = (s->udc_int_sta & s->udc_int_ena) != 0U;
+    dm5_aint_set_irq(s, EM1D_UDC_IRQ, pending ? 1 : 0);
+}
+
+static void dm5_udc_raise(DM5State *s, uint32_t bits)
+{
+    s->udc_int_sta |= bits;
+    dm5_udc_update_irq(s);
+}
+
+static void dm5_udc_schedule(DM5State *s, int64_t delay_ns)
+{
+    if (s->udc_timer) {
+        timer_mod(s->udc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+    }
+}
+
+static void dm5_udc_send_setup(DM5State *s, const uint8_t pkt[8], uint32_t expect_in)
+{
+    s->udc_setup0 = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) |
+                    ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
+    s->udc_setup1 = (uint32_t)pkt[4] | ((uint32_t)pkt[5] << 8) |
+                    ((uint32_t)pkt[6] << 16) | ((uint32_t)pkt[7] << 24);
+    s->udc_ep0_sta |= UDC_EP0_STA_SETUP;
+    s->udc_ep0_collect_len = 0;
+    s->udc_ep0_expect_len = expect_in;
+    s->udc_waiting_rsp = true;
+    dm5_udc_raise(s, UDC_INT_SETUP_DATA);
+}
+
+static void dm5_udc_pump_h2d(DM5State *s)
+{
+    const int ep = 2; /* CDC Bulk OUT = EP2 */
+    if (!s->udc_configured) {
+        return;
+    }
+    if (s->udc_epn_sta[ep] & UDC_EPN_STA_OUT_RDY) {
+        return;
+    }
+    if (s->udc_h2d_head == s->udc_h2d_tail) {
+        return;
+    }
+    uint32_t max_pkt = s->udc_epn_mps[ep] ? s->udc_epn_mps[ep] : 64U;
+    if (max_pkt > sizeof(s->udc_epn_rx[ep])) {
+        max_pkt = sizeof(s->udc_epn_rx[ep]);
+    }
+    uint32_t n = 0;
+    while (n < max_pkt && s->udc_h2d_head != s->udc_h2d_tail) {
+        s->udc_epn_rx[ep][n++] = s->udc_h2d_ring[s->udc_h2d_tail];
+        s->udc_h2d_tail = (s->udc_h2d_tail + 1U) % sizeof(s->udc_h2d_ring);
+    }
+    s->udc_epn_rx_len[ep] = n;
+    s->udc_epn_rx_pos[ep] = 0;
+    s->udc_epn_len[ep] = n;
+    s->udc_epn_sta[ep] |= UDC_EPN_STA_OUT_RDY;
+    dm5_udc_raise(s, UDC_INT_EPN_BIT(ep));
+}
+
+static void dm5_udc_host_step(DM5State *s)
+{
+    bool pulled_up = ((s->udc_ctrl & UDC_CTRL_BASE_EN) != 0U) &&
+                     ((s->udc_ctrl & UDC_CTRL_CONNECTB) == 0U);
+    if (!s->udc_vbus || !pulled_up) {
+        s->udc_host_state = UDC_HOST_IDLE;
+        s->udc_configured = false;
+        s->udc_waiting_rsp = false;
+        return;
+    }
+
+    if (s->udc_waiting_rsp) {
+        return;
+    }
+
+    switch (s->udc_host_state) {
+    case UDC_HOST_IDLE:
+        s->udc_host_state = UDC_HOST_RESET;
+        s->udc_status = UDC_STA_VBUS | UDC_STA_SPEED_HS;
+        s->udc_configured = false;
+        s->udc_addr = 0;
+        dm5_udc_raise(s, UDC_INT_BUS_RESET);
+        dm5_udc_schedule(s, 5000000LL);
+        break;
+    case UDC_HOST_RESET: {
+        static const uint8_t req[8] = { 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00 };
+        s->udc_host_state = UDC_HOST_GET_DEV;
+        dm5_udc_send_setup(s, req, 18);
+        break;
+    }
+    case UDC_HOST_GET_DEV: {
+        static const uint8_t req[8] = { 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        s->udc_host_state = UDC_HOST_SET_ADDR;
+        dm5_udc_send_setup(s, req, 0);
+        break;
+    }
+    case UDC_HOST_SET_ADDR: {
+        static const uint8_t req[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x09, 0x00 };
+        s->udc_host_state = UDC_HOST_GET_CFG9;
+        dm5_udc_send_setup(s, req, 9);
+        break;
+    }
+    case UDC_HOST_GET_CFG9: {
+        uint16_t tot = s->udc_cfg_total ? s->udc_cfg_total : 67U;
+        uint8_t req[8] = { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00,
+                           (uint8_t)(tot & 0xFF), (uint8_t)(tot >> 8) };
+        s->udc_host_state = UDC_HOST_GET_CFG_FULL;
+        dm5_udc_send_setup(s, req, tot);
+        break;
+    }
+    case UDC_HOST_GET_CFG_FULL: {
+        static const uint8_t req[8] = { 0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        s->udc_host_state = UDC_HOST_SET_CFG;
+        dm5_udc_send_setup(s, req, 0);
+        break;
+    }
+    case UDC_HOST_SET_CFG: {
+        s->udc_configured = true;
+        s->udc_enum_step_count++;
+        if (s->udc_dtr || s->udc_dtr_dirty) {
+            uint8_t val = s->udc_dtr ? 0x03 : 0x00;
+            uint8_t req[8] = { 0x21, 0x22, val, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            s->udc_dtr_dirty = false;
+            s->udc_host_state = UDC_HOST_SET_DTR;
+            dm5_udc_send_setup(s, req, 0);
+        } else {
+            s->udc_host_state = UDC_HOST_READY;
+            dm5_udc_pump_h2d(s);
+        }
+        break;
+    }
+    case UDC_HOST_SET_DTR:
+        s->udc_host_state = UDC_HOST_READY;
+        dm5_udc_pump_h2d(s);
+        break;
+    case UDC_HOST_READY:
+        if (s->udc_dtr_dirty) {
+            uint8_t val = s->udc_dtr ? 0x03 : 0x00;
+            uint8_t req[8] = { 0x21, 0x22, val, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            s->udc_dtr_dirty = false;
+            s->udc_host_state = UDC_HOST_SET_DTR;
+            dm5_udc_send_setup(s, req, 0);
+        } else {
+            dm5_udc_pump_h2d(s);
+        }
+        break;
+    }
+}
+
+static void dm5_udc_timer_cb(void *opaque)
+{
+    dm5_udc_host_step((DM5State *)opaque);
+}
+
+static void dm5_udc_ep0_tx_complete(DM5State *s)
+{
+    uint32_t pkt_len = s->udc_ep0_tx_len;
+    if (s->udc_waiting_rsp) {
+        for (uint32_t i = 0; i < pkt_len && s->udc_ep0_collect_len < sizeof(s->udc_ep0_collect); ++i) {
+            s->udc_ep0_collect[s->udc_ep0_collect_len++] = s->udc_ep0_tx[i];
+        }
+    }
+    s->udc_ep0_tx_len = 0;
+    s->udc_ep0_len = 0;
+    s->udc_ep0_sta |= UDC_EP0_STA_IN_END;
+    dm5_udc_raise(s, UDC_INT_EP0_IN);
+
+    if (s->udc_waiting_rsp) {
+        bool done = (s->udc_ep0_expect_len == 0) ||
+                    (s->udc_ep0_collect_len >= s->udc_ep0_expect_len) ||
+                    (pkt_len < 64U);
+        if (done) {
+            if (s->udc_host_state == UDC_HOST_GET_DEV && s->udc_ep0_collect_len >= 12) {
+                s->udc_desc_vid = (uint16_t)s->udc_ep0_collect[8] |
+                                  ((uint16_t)s->udc_ep0_collect[9] << 8);
+                s->udc_desc_pid = (uint16_t)s->udc_ep0_collect[10] |
+                                  ((uint16_t)s->udc_ep0_collect[11] << 8);
+            } else if (s->udc_host_state == UDC_HOST_GET_CFG9 && s->udc_ep0_collect_len >= 4) {
+                s->udc_cfg_total = (uint16_t)s->udc_ep0_collect[2] |
+                                   ((uint16_t)s->udc_ep0_collect[3] << 8);
+            }
+            s->udc_waiting_rsp = false;
+            dm5_udc_schedule(s, 2000000LL);
+        }
+    }
+}
+
+static uint32_t dm5_udc_reg_read(DM5State *s, uint32_t roff)
+{
+    switch (roff) {
+    case 0x0000: return s->udc_ctrl;
+    case 0x0004: return s->udc_status;
+    case 0x0008: return s->udc_addr;
+    case 0x0018: return s->udc_setup0;
+    case 0x001C: return s->udc_setup1;
+    case 0x0020: return s->udc_int_sta;
+    case 0x0024: return s->udc_int_ena;
+    case 0x0028: return s->udc_ep0_ctrl;
+    case 0x002C: return s->udc_ep0_sta;
+    case 0x0030: return s->udc_ep0_iena;
+    case 0x0034: return s->udc_ep0_len;
+    case 0x0038: {
+        uint32_t w = 0;
+        for (int i = 0; i < 4 && s->udc_ep0_rx_pos < s->udc_ep0_rx_len; ++i) {
+            w |= ((uint32_t)s->udc_ep0_rx[s->udc_ep0_rx_pos++] << (i * 8));
+        }
+        return w;
+    }
+    default: break;
+    }
+    if (roff >= 0x0040 && roff < 0x00A0) {
+        uint32_t ep = ((roff - 0x0040) / 0x20) + 1U;
+        uint32_t er = (roff - 0x0040) % 0x20;
+        switch (er) {
+        case 0x00: return s->udc_epn_ctrl[ep];
+        case 0x04: return s->udc_epn_sta[ep];
+        case 0x08: return s->udc_epn_iena[ep];
+        case 0x10: return (s->udc_epn_mps[ep] << 16) | (s->udc_epn_len[ep] & 0xFFFFU);
+        case 0x14: {
+            uint32_t w = 0;
+            for (int i = 0; i < 4 && s->udc_epn_rx_pos[ep] < s->udc_epn_rx_len[ep]; ++i) {
+                w |= ((uint32_t)s->udc_epn_rx[ep][s->udc_epn_rx_pos[ep]++] << (i * 8));
+            }
+            if (s->udc_epn_rx_pos[ep] >= s->udc_epn_rx_len[ep] && s->udc_h2d_head != s->udc_h2d_tail) {
+                dm5_udc_schedule(s, 500000LL);
+            }
+            return w;
+        }
+        default: break;
+        }
+    }
+    return 0;
+}
+
+static void dm5_udc_reg_write(DM5State *s, uint32_t roff, uint32_t val)
+{
+    switch (roff) {
+    case 0x0000: {
+        uint32_t old = s->udc_ctrl;
+        if (val & UDC_CTRL_SOFTRST) {
+            s->udc_ctrl = val & ~UDC_CTRL_SOFTRST;
+            s->udc_addr = 0;
+            s->udc_int_sta = 0;
+            s->udc_ep0_sta = 0;
+            s->udc_ep0_tx_len = 0;
+            s->udc_configured = false;
+            s->udc_waiting_rsp = false;
+            s->udc_host_state = UDC_HOST_IDLE;
+            dm5_udc_update_irq(s);
+        } else {
+            s->udc_ctrl = val;
+        }
+        bool was_up = ((old & UDC_CTRL_BASE_EN) && !(old & UDC_CTRL_CONNECTB));
+        bool now_up = ((s->udc_ctrl & UDC_CTRL_BASE_EN) && !(s->udc_ctrl & UDC_CTRL_CONNECTB));
+        if (now_up && !was_up && s->udc_vbus) {
+            s->udc_host_state = UDC_HOST_IDLE;
+            s->udc_waiting_rsp = false;
+            dm5_udc_schedule(s, 5000000LL);
+        } else if (!now_up && was_up) {
+            s->udc_host_state = UDC_HOST_IDLE;
+            s->udc_configured = false;
+            s->udc_waiting_rsp = false;
+        }
+        return;
+    }
+    case 0x0008: s->udc_addr = val & 0x7FU; return;
+    case 0x0020: s->udc_int_sta &= ~val; dm5_udc_update_irq(s); return;
+    case 0x0024: s->udc_int_ena = val; dm5_udc_update_irq(s); return;
+    case 0x0028:
+        s->udc_ep0_ctrl = val;
+        if (val & UDC_EP0_SEND_ZLP) {
+            s->udc_ep0_tx_len = 0;
+            dm5_udc_ep0_tx_complete(s);
+        }
+        return;
+    case 0x002C: s->udc_ep0_sta &= ~val; return;
+    case 0x0030: s->udc_ep0_iena = val; return;
+    case 0x0034:
+        s->udc_ep0_len = val & 0xFFFFU;
+        s->udc_ep0_tx_len = 0;
+        return;
+    case 0x003C: {
+        for (int i = 0; i < 4 && s->udc_ep0_tx_len < s->udc_ep0_len &&
+                        s->udc_ep0_tx_len < sizeof(s->udc_ep0_tx); ++i) {
+            s->udc_ep0_tx[s->udc_ep0_tx_len++] = (uint8_t)((val >> (i * 8)) & 0xFFU);
+        }
+        if (s->udc_ep0_tx_len >= s->udc_ep0_len && s->udc_ep0_len > 0) {
+            dm5_udc_ep0_tx_complete(s);
+        }
+        return;
+    }
+    default: break;
+    }
+    if (roff >= 0x0040 && roff < 0x00A0) {
+        uint32_t ep = ((roff - 0x0040) / 0x20) + 1U;
+        uint32_t er = (roff - 0x0040) % 0x20;
+        switch (er) {
+        case 0x00:
+            s->udc_epn_ctrl[ep] = val & ~(UDC_EPN_CLR_FIFO | UDC_EPN_SEND_ZLP | UDC_EPN_START_TX);
+            if (val & UDC_EPN_CLR_FIFO) {
+                s->udc_epn_tx_len[ep] = 0;
+                s->udc_epn_rx_len[ep] = 0;
+                s->udc_epn_rx_pos[ep] = 0;
+                s->udc_epn_sta[ep] = 0;
+            }
+            if (val & UDC_EPN_START_TX) {
+                if (ep == 2 && s->udc_epn_tx_len[ep] > 0 &&
+                    qemu_chr_fe_backend_connected(&s->usb_chr)) {
+                    qemu_chr_fe_write_all(&s->usb_chr, s->udc_epn_tx[ep], s->udc_epn_tx_len[ep]);
+                }
+                s->udc_epn_tx_len[ep] = 0;
+                s->udc_epn_len[ep] = 0;
+                s->udc_epn_sta[ep] |= UDC_EPN_STA_IN_END;
+                dm5_udc_raise(s, UDC_INT_EPN_BIT(ep));
+            }
+            return;
+        case 0x04: s->udc_epn_sta[ep] &= ~val; return;
+        case 0x08: s->udc_epn_iena[ep] = val; return;
+        case 0x10:
+            s->udc_epn_mps[ep] = (val >> 16) & 0xFFFFU;
+            s->udc_epn_len[ep] = val & 0xFFFFU;
+            s->udc_epn_tx_len[ep] = 0;
+            return;
+        case 0x18:
+            for (int i = 0; i < 4 && s->udc_epn_tx_len[ep] < s->udc_epn_len[ep] &&
+                            s->udc_epn_tx_len[ep] < sizeof(s->udc_epn_tx[ep]); ++i) {
+                s->udc_epn_tx[ep][s->udc_epn_tx_len[ep]++] = (uint8_t)((val >> (i * 8)) & 0xFFU);
+            }
+            return;
+        default: break;
+        }
+    }
+}
+
+static int dm5_usb_chr_can_receive(void *opaque)
+{
+    DM5State *s = opaque;
+    uint32_t used = (s->udc_h2d_head - s->udc_h2d_tail) % sizeof(s->udc_h2d_ring);
+    return (int)(sizeof(s->udc_h2d_ring) - 1U - used);
+}
+
+static void dm5_usb_chr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    DM5State *s = opaque;
+    for (int i = 0; i < size; ++i) {
+        uint32_t next = (s->udc_h2d_head + 1U) % sizeof(s->udc_h2d_ring);
+        if (next != s->udc_h2d_tail) {
+            s->udc_h2d_ring[s->udc_h2d_head] = buf[i];
+            s->udc_h2d_head = next;
+        }
+    }
+    dm5_udc_pump_h2d(s);
+}
+
+static void dm5_usb_chr_event(void *opaque, QEMUChrEvent event)
+{
+    DM5State *s = opaque;
+    if (event == CHR_EVENT_OPENED) {
+        s->usb_chr_connected = true;
+        if (s->udc_vbus && !s->udc_dtr) {
+            s->udc_dtr = true;
+            s->udc_dtr_dirty = true;
+            dm5_udc_schedule(s, 2000000LL);
+        }
+    } else if (event == CHR_EVENT_CLOSED) {
+        s->usb_chr_connected = false;
+        if (s->udc_dtr) {
+            s->udc_dtr = false;
+            s->udc_dtr_dirty = true;
+            dm5_udc_schedule(s, 2000000LL);
+        }
+    }
+}
+
+static uint64_t dm5_usb_read(void *o, hwaddr off, unsigned sz)
+{
+    DM5State *s = o;
+    uint32_t addr = 0xCC000000U + (uint32_t)off;
+    if (addr >= EM1D_UDC_BASE && addr < EM1D_UDC_BASE + 0x200U) {
+        return dm5_udc_reg_read(s, addr - EM1D_UDC_BASE);
+    }
+    return dm5_generic_read(o, off, sz, 0xCC000000U);
+}
+
+static void dm5_usb_write(void *o, hwaddr off, uint64_t v, unsigned sz)
+{
+    DM5State *s = o;
+    uint32_t addr = 0xCC000000U + (uint32_t)off;
+    if (addr >= EM1D_UDC_BASE && addr < EM1D_UDC_BASE + 0x200U) {
+        dm5_udc_reg_write(s, addr - EM1D_UDC_BASE, (uint32_t)v);
+        return;
+    }
+    dm5_generic_write(o, off, v, sz, 0xCC000000U);
+}
 
 static uint64_t dm5_memc_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -3102,6 +3586,8 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
             "\"headphone\":%s,\"extmic\":%s,"
             "\"leds\":%u,\"backlight\":%u,\"lcd_fb\":\"0x%08x\",\"lcd_enabled\":%s,"
             "\"audio_bytes\":%llu,\"dsp_cmds\":%u,"
+            "\"usb_vbus\":%s,\"usb_configured\":%s,\"usb_dtr\":%s,\"usb_addr\":%u,"
+            "\"usb_vid\":\"0x%04x\",\"usb_pid\":\"0x%04x\","
             "\"aint_ien\":[\"0x%08x\",\"0x%08x\",\"0x%08x\"],"
             "\"aint_raw\":[\"0x%08x\",\"0x%08x\",\"0x%08x\"]}",
             env->regs[15], env->regs[13], env->regs[14],
@@ -3121,6 +3607,11 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
             s->lcd_fb_addr, s->lcd_enabled ? "true" : "false",
             (unsigned long long)s->audio_bytes_written,
             s->dsp_cmd_count,
+            s->udc_vbus ? "true" : "false",
+            s->udc_configured ? "true" : "false",
+            s->udc_dtr ? "true" : "false",
+            s->udc_addr,
+            s->udc_desc_vid, s->udc_desc_pid,
             s->aint_ien[0], s->aint_ien[1], s->aint_ien[2],
             s->aint_raw[0], s->aint_raw[1], s->aint_raw[2]);
     } else if (strstr(line, "\"cmd\":\"regs\"") || strstr(line, "\"cmd\": \"regs\"")) {
@@ -3175,6 +3666,43 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
         } else {
             reply = g_strdup("{\"ok\":false,\"error\":\"invalid key payload\"}");
         }
+    } else if (strstr(line, "\"cmd\":\"usb\"")) {
+        const char *vp = strstr(line, "\"vbus\":");
+        if (vp) {
+            bool nv = (strncmp(vp + 7, "true", 4) == 0);
+            if (nv != s->udc_vbus) {
+                s->udc_vbus = nv;
+                if (nv) {
+                    s->udc_status |= UDC_STA_VBUS;
+                    s->udc_host_state = UDC_HOST_IDLE;
+                    s->udc_waiting_rsp = false;
+                    dm5_udc_raise(s, UDC_INT_VBUS);
+                    dm5_udc_schedule(s, 5000000LL);
+                } else {
+                    s->udc_status &= ~(UDC_STA_VBUS | UDC_STA_SPEED_HS);
+                    s->udc_configured = false;
+                    s->udc_waiting_rsp = false;
+                    s->udc_host_state = UDC_HOST_IDLE;
+                    dm5_udc_raise(s, UDC_INT_VBUS);
+                }
+            }
+        }
+        const char *dp = strstr(line, "\"dtr\":");
+        if (dp) {
+            bool nd = (strncmp(dp + 6, "true", 4) == 0);
+            if (nd != s->udc_dtr) {
+                s->udc_dtr = nd;
+                s->udc_dtr_dirty = true;
+                dm5_udc_schedule(s, 2000000LL);
+            }
+        }
+        reply = g_strdup_printf(
+            "{\"ok\":true,\"usb_vbus\":%s,\"usb_configured\":%s,\"usb_dtr\":%s,"
+            "\"usb_addr\":%u,\"usb_vid\":\"0x%04x\",\"usb_pid\":\"0x%04x\"}",
+            s->udc_vbus ? "true" : "false",
+            s->udc_configured ? "true" : "false",
+            s->udc_dtr ? "true" : "false",
+            s->udc_addr, s->udc_desc_vid, s->udc_desc_pid);
     } else if (strstr(line, "\"cmd\":\"sd_eject\"")) {
         s->sdhi[0].present = false;
         s->sdhi[0].info1 |= 0x0008U; /* SD_INFO1 CARD_REM */
@@ -3636,8 +4164,17 @@ static void olympus_init(MachineState *machine, const OlympusBoard *board)
                                  dm5_ctl_receive, NULL, NULL, s, NULL, true);
     }
 
+    /* Wire serial2 -> virtual USB CDC-ACM host bulk bridge */
+    if (serial_hd(2)) {
+        qemu_chr_fe_init(&s->usb_chr, serial_hd(2), &error_abort);
+        qemu_chr_fe_set_handlers(&s->usb_chr, dm5_usb_chr_can_receive,
+                                 dm5_usb_chr_receive, dm5_usb_chr_event,
+                                 NULL, s, NULL, true);
+    }
+
     /* Timers */
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->udc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dm5_udc_timer_cb, s);
     s->tick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dm5_tick_cb, s);
     s->tick_next_ns = now + 1000000LL;
     timer_mod(s->tick_timer, s->tick_next_ns);

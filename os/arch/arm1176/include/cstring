@@ -1,0 +1,8 @@
+#ifndef EM1D_CSTRING
+#define EM1D_CSTRING
+#include <string.h>
+namespace std {
+using ::memcpy; using ::memmove; using ::memset; using ::memcmp;
+using ::strlen; using ::strnlen; using ::strcmp; using ::strncmp; using ::strncpy;
+}
+#endif

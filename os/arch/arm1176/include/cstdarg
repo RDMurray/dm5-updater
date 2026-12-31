@@ -1,0 +1,5 @@
+#ifndef EM1D_CSTDARG
+#define EM1D_CSTDARG
+#include <stdarg.h>
+namespace std { using ::va_list; }
+#endif

@@ -127,7 +127,11 @@ The firmware's factory MBR template at VA `0x30DAC220` (`f_mkfs` at `0x301B7740`
 
 ### LCDC (`0x40270000`) & IMC (`0x40260000`)
 - 240×320 QVGA (`H_ACTIVE=240`, `V_ACTIVE=320`, 60 Hz VSync IRQ 20).
+- Verified `LCDC` timing registers from `FUN_301827b6`: `0x40270030` `H_TOTAL=258 (0x102)`, `0x40270034` `H_ACTIVE=240 (0xF0)`, `0x40270038` `H_SYNC=6`, `0x4027003C` `H_PORCH=12`, `0x40270040` `V_TOTAL=338 (0x152)`, `0x40270044` `V_ACTIVE=320 (0x140)`, `0x40270048` `V_SYNC=6`, `0x4027004C` `V_PORCH=12`.
 - IMC Layer 0–3 framebuffer base registers at `0x40260234`, `0x40260334`, `0x40260434`, `0x40260534` point to 16-bit RGB565 framebuffers in uncached SDRAM (`0x33800000..0x33FFFFFF`).
+
+### Phase 0 Note: `0xCC010000` Window & USB UDC
+- In both DM-5 (`0x30091220`) and LS-100 (`0x30003ba4`), `0xCC010000` is mapped as Device (`0xCC000416` in L1 tables); the stock kernel writes `-1` to `0xCC01E200..0xCC01E214` (secondary interrupt-bank clear) alongside `AINT` (`0xC0020000`). The standalone ThreadX OS and QEMU `em1d_udc` model place the configurable `nbu2ss` USB 2.0 UDC register block at `0xCC010000..0xCC0101FF` (`EM1D_USB_UDC_BASE`, IRQ 16 `EM1D_IRQ_USB_UDC`), leaving `0xCC01E200` untouched. On physical hardware bring-up, confirm the exact silicon `nbu2ss` MMIO base/IRQ and `SBPRC` `VBUS_DET` status register before flashing over the USB cable.
 
 ### GIO (`0xC0050000`) Keypad Matrix, Switches & LEDs
 - 4 banks × 32 pins (`+0x00`, `+0x40`, `+0x80`, `+0x200`; `GIO_E1=+0x00`, `GIO_E0=+0x04`, `GIO_OL=+0x08`, `GIO_OH=+0x0C`, `GIO_I=+0x10`).

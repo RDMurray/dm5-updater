@@ -246,14 +246,17 @@ class DM5Emulator:
         qmp_port: int = DEFAULT_QMP_PORT,
         uart_port: int = DEFAULT_UART_PORT,
         ctl_port: int = DEFAULT_CTL_PORT,
+        usb_cdc_port: Optional[int] = None,
     ):
         self.host = host
         self.qmp_port = qmp_port
         self.uart_port = uart_port
         self.ctl_port = ctl_port
+        self.usb_cdc_port = usb_cdc_port
         self.qmp = QmpClient(host, qmp_port)
         self.ctl = CtlClient(host, ctl_port)
         self.uart = UartClient(host, uart_port)
+        self.usb_cdc = UartClient(host, usb_cdc_port) if usb_cdc_port is not None else None
         self.proc: Optional[subprocess.Popen] = None
 
     @staticmethod
@@ -264,6 +267,7 @@ class DM5Emulator:
         qmp_port: int = DEFAULT_QMP_PORT,
         uart_port: int = DEFAULT_UART_PORT,
         ctl_port: int = DEFAULT_CTL_PORT,
+        usb_cdc_port: Optional[int] = None,
         gdb_port: Optional[int] = None,
         boot_mode: str = "sdram",
         boot_key: Optional[str] = None,
@@ -294,6 +298,10 @@ class DM5Emulator:
             "-serial", f"tcp:127.0.0.1:{uart_port},server=on,wait=off",
             "-serial", f"tcp:127.0.0.1:{ctl_port},server=on,wait=off",
         ]
+        if usb_cdc_port is not None:
+            qemu_args += [
+                "-serial", f"tcp:127.0.0.1:{usb_cdc_port},server=on,wait=off",
+            ]
         if emmc_path is not None and emmc_path.exists():
             qemu_args += [
                 "-drive", f"file={win_to_wsl_path(emmc_path)},if=none,id=emmc,format=raw",
@@ -334,6 +342,7 @@ class DM5Emulator:
             qmp_port=self.qmp_port,
             uart_port=self.uart_port,
             ctl_port=self.ctl_port,
+            usb_cdc_port=self.usb_cdc_port,
             gdb_port=gdb_port,
             boot_mode=boot_mode,
             boot_key=boot_key,
@@ -359,12 +368,16 @@ class DM5Emulator:
                 self.qmp.connect()
                 self.ctl.connect()
                 self.uart.connect()
+                if self.usb_cdc is not None:
+                    self.usb_cdc.connect()
                 return self.status()
             except OSError as exc:
                 last_err = exc
                 self.qmp.close()
                 self.ctl.close()
                 self.uart.close()
+                if self.usb_cdc is not None:
+                    self.usb_cdc.close()
                 time.sleep(0.15)
         raise TimeoutError(f"Timed out waiting for DM-5 emulator sockets: {last_err}")
 
@@ -380,6 +393,8 @@ class DM5Emulator:
                 self.qmp.execute("quit")
             except Exception:
                 pass
+        if self.usb_cdc is not None:
+            self.usb_cdc.close()
         self.uart.close()
         self.ctl.close()
         self.qmp.close()
@@ -531,3 +546,11 @@ class DM5Emulator:
 
     def sd_insert(self) -> Dict[str, Any]:
         return self.ctl.request({"cmd": "sd_insert"})
+
+    def set_usb(self, vbus: Optional[bool] = None, dtr: Optional[bool] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"cmd": "usb"}
+        if vbus is not None:
+            payload["vbus"] = bool(vbus)
+        if dtr is not None:
+            payload["dtr"] = bool(dtr)
+        return self.ctl.request(payload)

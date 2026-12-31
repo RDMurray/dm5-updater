@@ -1,0 +1,5 @@
+#ifndef EM1D_CSTDLIB
+#define EM1D_CSTDLIB
+#include <stdlib.h>
+namespace std { using ::abort; using ::strtoul; }
+#endif

@@ -3191,13 +3191,19 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
         dm5_sdhi_update_irq(s, 0);
         reply = g_strdup_printf("{\"ok\":true,\"sd_present\":%s}", s->sdhi[0].present ? "true" : "false");
     } else if (strstr(line, "\"cmd\":\"switch\"")) {
-        if (strstr(line, "\"name\":\"hold\"")) {
+        bool hold = strstr(line, "\"name\":\"hold\"") != NULL;
+        bool headphone = strstr(line, "\"name\":\"headphone\"") != NULL;
+        bool extmic = strstr(line, "\"name\":\"extmic\"") != NULL;
+
+        if (s->board->gio4_headphone ? hold : (headphone || extmic)) {
+            reply = g_strdup("{\"ok\":false,\"error\":\"unsupported switch on this board\"}");
+        } else if (hold) {
             s->hold_switch = strstr(line, "\"value\":true") != NULL;
             reply = g_strdup_printf("{\"ok\":true,\"hold\":%s}", s->hold_switch ? "true" : "false");
-        } else if (strstr(line, "\"name\":\"headphone\"")) {
+        } else if (headphone) {
             s->headphone_inserted = strstr(line, "\"value\":true") != NULL;
             reply = g_strdup_printf("{\"ok\":true,\"headphone\":%s}", s->headphone_inserted ? "true" : "false");
-        } else if (strstr(line, "\"name\":\"extmic\"")) {
+        } else if (extmic) {
             s->extmic_inserted = strstr(line, "\"value\":true") != NULL;
             reply = g_strdup_printf("{\"ok\":true,\"extmic\":%s}", s->extmic_inserted ? "true" : "false");
         } else if (strstr(line, "\"name\":\"power\"")) {

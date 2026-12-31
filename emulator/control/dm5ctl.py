@@ -269,7 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--ms", type=int, default=200)
     p_key.add_argument("--gap-ms", type=int, default=250)
 
-    p_sw = sub.add_parser("switch", help="Control POWER/HOLD/headphone/ext-mic switches")
+    p_sw = sub.add_parser("switch", help="Control power, LS-100 hold, or DM-5 headphone/extmic")
     p_sw.add_argument("name", choices=["hold", "power", "headphone", "extmic"])
     p_sw.add_argument("state", choices=["on", "off"])
 
@@ -338,7 +338,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 keys = [k.strip() for k in args.target.split(",") if k.strip()]
                 _emit(emu.key_sequence(keys, hold_ms=args.ms, gap_ms=args.gap_ms), args.json)
         elif args.command == "switch":
-            _emit(emu.set_switch(args.name, args.state == "on"), args.json)
+            result = emu.set_switch(args.name, args.state == "on")
+            _emit(result, args.json)
+            return 0 if result.get("ok") else 1
         elif args.command == "screen":
             if args.action == "save":
                 _emit(emu.save_screenshot(Path(args.out)), args.json)

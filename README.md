@@ -41,3 +41,7 @@ See [`emulator/README.md`](emulator/README.md) for building and testing dual-boo
 - **Folder Mode overlay:** See [`firmware_mod/README.md`](firmware_mod/README.md) for extracting the stock installer and building the Slot-2 Folder Mode dual-boot image (`build/t2020_firm_folder_mode.bin`).
 - **Linux updater:** See [`linux-updater/README.md`](linux-updater/README.md) for the Python `SG_IO` CLI updater (`dm5-update`, including `--allow-custom-image`).
 - **QEMU emulator:** See [`emulator/README.md`](emulator/README.md) for the QEMU-based full-system Olympus DM-5 emulator (unmodified & dual-boot firmware, live LCD, keyboard-mapped controls, real-time audio / Voice Guidance TTS, and agent CLI) and [`emulator/docs/dm5-hardware-spec.md`](emulator/docs/dm5-hardware-spec.md) for the hardware, RTOS, and storage specification.
+
+## License
+
+Original code in this repository is licensed under the **MIT License**; however, the project as a whole (and compiled Folder Mode firmware images linking vendored Rockbox `lib/rbcodec` decoders) is covered by the **GNU General Public License, Version 2 (GPLv2)**. See [`LICENSE.md`](LICENSE.md) for full details.

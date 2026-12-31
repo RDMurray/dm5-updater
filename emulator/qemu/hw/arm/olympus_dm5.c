@@ -107,16 +107,18 @@ typedef struct OlympusBoard {
     uint8_t key_cols[4];
     int key_ncols;
     uint32_t dsp_desc_base;
+    bool gio4_headphone; /* DM-5: GIO 4 = EAR jack (high=inserted);
+                            LS-100: GIO 4 = HOLD (low=hold) */
 } OlympusBoard;
 static const OlympusBoard olympus_dm5_board = {
     "olympus-dm5", 0, DM5_LCD_WIDTH, DM5_LCD_HEIGHT,
     { 86, 108, 109, 85, 0 }, 4, { 7, 3, 2, 0 }, 3,
-    0x31796ff0U,
+    0x31796ff0U, true,
 };
 static const OlympusBoard olympus_ls100_board = {
     "olympus-ls100", 0xCC, 176, 220,
     { 86, 108, 109, 85, 111 }, 5, { 7, 3, 2, 8 }, 4,
-    0x3188b970U,
+    0x3188b970U, false,
 };
 
 typedef struct DM5State {
@@ -186,6 +188,8 @@ typedef struct DM5State {
     int64_t key_down_ns[20];
     QEMUTimer *key_release_timer;
     bool hold_switch;
+    bool headphone_inserted; /* DM-5 GIO 4, high = inserted */
+    bool extmic_inserted;    /* DM-5 GIO 6, low = inserted */
     bool power_switch;
     bool usb_vbus;
     uint32_t led_state;      /* bit0=REC, bit1=PLAY, bit2=BACKLIGHT */
@@ -1306,11 +1310,29 @@ static uint64_t dm5_apb_read(void *opaque, hwaddr offset, unsigned size)
                             }
                         }
                     }
-                    /* Direct HOLD switch on GIO 4 (1=normal, 0=HOLD) */
-                    if (s->hold_switch) {
-                        val &= ~(1U << 4);
+                    if (bd->gio4_headphone) {
+                        /* DM-5: GIO 4 is the EAR jack switch, polled by
+                         * FUN_3002ee9c (v1.51); high = headphones in,
+                         * which routes codec output away from speaker.
+                         * GIO 6 is the external-mic jack, low = in. */
+                        if (s->headphone_inserted) {
+                            val |= (1U << 4);
+                        } else {
+                            val &= ~(1U << 4);
+                        }
+                        if (s->extmic_inserted) {
+                            val &= ~(1U << 6);
+                        } else {
+                            val |= (1U << 6);
+                        }
                     } else {
-                        val |= (1U << 4);
+                        /* LS-100: direct HOLD switch on GIO 4
+                         * (1=normal, 0=HOLD) */
+                        if (s->hold_switch) {
+                            val &= ~(1U << 4);
+                        } else {
+                            val |= (1U << 4);
+                        }
                     }
                 }
             } else if (roff == 0x24) {
@@ -3077,6 +3099,7 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
             "\"cpsr\":\"0x%08x\",\"sctlr\":\"0x%08x\",\"ttbr0\":\"0x%08x\","
             "\"mmu\":%s,\"thumb\":%s,\"ticks\":%llu,\"vsync\":%llu,"
             "\"mmio_events\":%llu,\"key_mask\":%u,\"hold\":%s,\"power\":%s,"
+            "\"headphone\":%s,\"extmic\":%s,"
             "\"leds\":%u,\"backlight\":%u,\"lcd_fb\":\"0x%08x\",\"lcd_enabled\":%s,"
             "\"audio_bytes\":%llu,\"dsp_cmds\":%u,"
             "\"aint_ien\":[\"0x%08x\",\"0x%08x\",\"0x%08x\"],"
@@ -3092,6 +3115,8 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
             s->key_mask,
             s->hold_switch ? "true" : "false",
             s->power_switch ? "true" : "false",
+            s->headphone_inserted ? "true" : "false",
+            s->extmic_inserted ? "true" : "false",
             s->led_state, s->backlight_pwm,
             s->lcd_fb_addr, s->lcd_enabled ? "true" : "false",
             (unsigned long long)s->audio_bytes_written,
@@ -3166,9 +3191,21 @@ static void dm5_ctl_handle_line(DM5State *s, const char *line)
         dm5_sdhi_update_irq(s, 0);
         reply = g_strdup_printf("{\"ok\":true,\"sd_present\":%s}", s->sdhi[0].present ? "true" : "false");
     } else if (strstr(line, "\"cmd\":\"switch\"")) {
-        if (strstr(line, "\"name\":\"hold\"")) {
+        bool hold = strstr(line, "\"name\":\"hold\"") != NULL;
+        bool headphone = strstr(line, "\"name\":\"headphone\"") != NULL;
+        bool extmic = strstr(line, "\"name\":\"extmic\"") != NULL;
+
+        if (s->board->gio4_headphone ? hold : (headphone || extmic)) {
+            reply = g_strdup("{\"ok\":false,\"error\":\"unsupported switch on this board\"}");
+        } else if (hold) {
             s->hold_switch = strstr(line, "\"value\":true") != NULL;
             reply = g_strdup_printf("{\"ok\":true,\"hold\":%s}", s->hold_switch ? "true" : "false");
+        } else if (headphone) {
+            s->headphone_inserted = strstr(line, "\"value\":true") != NULL;
+            reply = g_strdup_printf("{\"ok\":true,\"headphone\":%s}", s->headphone_inserted ? "true" : "false");
+        } else if (extmic) {
+            s->extmic_inserted = strstr(line, "\"value\":true") != NULL;
+            reply = g_strdup_printf("{\"ok\":true,\"extmic\":%s}", s->extmic_inserted ? "true" : "false");
         } else if (strstr(line, "\"name\":\"power\"")) {
             s->power_switch = strstr(line, "\"value\":true") != NULL;
             reply = g_strdup_printf("{\"ok\":true,\"power\":%s}", s->power_switch ? "true" : "false");

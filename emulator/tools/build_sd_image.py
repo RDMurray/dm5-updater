@@ -12,8 +12,11 @@ from __future__ import annotations
 import argparse
 import io
 import math
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import wave
 from pathlib import Path
 from typing import Dict, Optional
@@ -39,6 +42,69 @@ def make_test_wav(duration_s: float = 0.5, freq_hz: float = 440.0, sr: int = 160
             frames.extend(struct.pack("<h", val))
         wf.writeframes(bytes(frames))
     return buf.getvalue()
+
+
+def _ffmpeg_sine(
+    ffmpeg_bin: str,
+    tmp_dir: Path,
+    filename: str,
+    freq_hz: float,
+    sr: int,
+    channels: int,
+    duration_s: float,
+    extra_args: list[str],
+) -> bytes:
+    out_file = tmp_dir / filename
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency={freq_hz}:sample_rate={sr}:duration={duration_s}",
+        "-ac",
+        str(channels),
+        "-af",
+        "volume=4.0",
+        *extra_args,
+        str(out_file),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_file.read_bytes()
+
+
+def make_multiformat_fixtures(duration_s: float = 2.5) -> Dict[str, bytes]:
+    """Generate real encoded fixtures across all supported Folder Mode audio formats via ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg is required on PATH to generate multi-format audio fixtures")
+
+    specs = [
+        ("01_wav_44k16.wav",    440.0, 44100, 2, ["-c:a", "pcm_s16le"]),
+        ("02_wav_48k24.wav",    523.0, 48000, 2, ["-c:a", "pcm_s24le"]),
+        ("03_wav_96k24.wav",    659.0, 96000, 2, ["-c:a", "pcm_s24le"]),
+        ("04_wav_22k_mono.wav", 587.0, 22050, 1, ["-c:a", "pcm_s16le"]),
+        ("05_aiff_48k24.aiff",  784.0, 48000, 2, ["-c:a", "pcm_s24be"]),
+        ("06_flac_48k24.flac",  494.0, 48000, 2, ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]),
+        ("07_vorbis_44k.ogg",   554.0, 44100, 2, ["-c:a", "libvorbis", "-q:a", "4"]),
+        ("08_opus_48k.opus",    622.0, 48000, 2, ["-c:a", "libopus", "-b:a", "96k"]),
+        ("09_aac_44k.m4a",      698.0, 44100, 2, ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]),
+        ("10_alac_48k.m4a",     740.0, 48000, 2, ["-c:a", "alac", "-movflags", "+faststart"]),
+        ("11_wavpack_48k24.wv", 830.0, 48000, 2, ["-c:a", "wavpack", "-sample_fmt", "s32p", "-bits_per_raw_sample", "24"]),
+        ("12_mp3_48k.mp3",      440.0, 48000, 2, ["-c:a", "libmp3lame", "-b:a", "128k"]),
+        ("13_wma_44k.wma",      523.0, 44100, 2, ["-c:a", "wmav2", "-b:a", "128k"]),
+        ("14_aac_44k.aac",      880.0, 44100, 2, ["-c:a", "aac", "-b:a", "128k", "-f", "adts"]),
+    ]
+
+    out: Dict[str, bytes] = {}
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        for fname, freq, sr, ch, args in specs:
+            out[f"TestAudio/{fname}"] = _ffmpeg_sine(ffmpeg_bin, td_path, fname, freq, sr, ch, duration_s, args)
+    return out
 
 
 def build_sd_image(

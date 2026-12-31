@@ -15,10 +15,12 @@ Tests in true `boot=sram` dual-boot mode with BOTH virtual eMMC (C:) and virtual
 from __future__ import annotations
 
 import re
+import struct
 import sys
 import tempfile
 import time
 import unittest
+import wave
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +51,55 @@ def _paced_shell(emu: DM5Emulator, cmd: str, wait_s: float = 1.0) -> str:
         if "\n> " in out or out.endswith("> "):
             break
     return out.strip()
+
+
+def _drain_all_audio(emu: DM5Emulator) -> None:
+    """Drain QEMU's entire audio ring (each audio_drain call returns at most 64 KiB)."""
+    for _ in range(40):
+        pcm, _, _, _ = emu.audio_drain()
+        if len(pcm) < 65536:
+            break
+
+
+def _measure_tone_hz(wav_path: Path, hw_sr: int) -> tuple[float, int, str]:
+    """Measure dominant sine-wave frequency (using hw_sr) and peak amplitude from captured stereo PCM."""
+    with wave.open(str(wav_path), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    n_samples = len(raw) // 4
+    if n_samples < 400:
+        return 0.0, 0, f"short n={n_samples}"
+    # Unpack left channel (int16_t stereo interleaved)
+    left = struct.unpack(f"<{n_samples * 2}h", raw)[0::2]
+    # Trim leading/trailing 15% to avoid start/stop transients
+    lo = n_samples * 15 // 100
+    hi = n_samples * 85 // 100
+    seg = left[lo:hi]
+    peak = max(abs(x) for x in seg) if seg else 0
+    if peak < 500:
+        return 0.0, peak, f"quiet n={n_samples} peak={peak}"
+    thresh = peak // 4
+    state = 0
+    crossings: list[int] = []
+    for idx, v in enumerate(seg):
+        if state <= 0 and v > thresh:
+            if state == -1:
+                crossings.append(idx)
+            state = 1
+        elif state >= 0 and v < -thresh:
+            state = -1
+    if len(crossings) < 4:
+        return 0.0, peak, f"few_zc={len(crossings)} n={n_samples} peak={peak} head={seg[:16]}"
+    periods = [crossings[i + 1] - crossings[i] for i in range(len(crossings) - 1)]
+    periods_sorted = sorted(periods)
+    med_p = periods_sorted[len(periods_sorted) // 2]
+    avg_p = (crossings[-1] - crossings[0]) / float(len(crossings) - 1)
+    zeros = sum(1 for x in seg if abs(x) < 16)
+    diag = (
+        f"n={n_samples} zc={len(crossings)} avg_p={avg_p:.1f} med_p={med_p} "
+        f"min_p={periods_sorted[0]} max_p={periods_sorted[-1]} "
+        f"zero_pct={100.0*zeros/len(seg):.1f}% p_head={periods[:12]} s_head={seg[:16]}"
+    )
+    return (float(hw_sr) / avg_p) if avg_p > 0 else 0.0, peak, diag
 
 
 class TestFolderModeE2E(unittest.TestCase):
@@ -556,6 +607,254 @@ class TestFolderModeE2E(unittest.TestCase):
             self.assertIn("home=1", st_home)
             self.assertIn("hcur=7", st_home)
             self.assertIn("active=0", st_home)
+        finally:
+            emu.close(terminate=True)
+
+    def test_03_rockbox_multiformat_playback_and_pref_play(self):
+        """Verify Rockbox multi-format playback (44.1/48/96/22.05kHz, 16/24-bit, WAV/AIFF/FLAC/OGG/Opus/M4A AAC & ALAC/ADTS AAC/WavPack/MP3),
+        WMA on DSP, pause/resume, and persistent MP3 Decoder toggle in both PrefPlay.c and F3 Context Menu."""
+        td = Path(self._tmp.name)
+        sd_multi = td / "sd_multiformat.img"
+        fixtures = sd_builder.make_multiformat_fixtures(duration_s=4.0)
+        sd_builder.build_sd_image(sd_multi, size_mib=64, files=fixtures)
+
+        emu = DM5Emulator(qmp_port=self.qmp_port + 20, uart_port=self.uart_port + 20, ctl_port=self.ctl_port + 20)
+        try:
+            emu.launch(
+                fw_path=self.mod_fw,
+                emmc_path=self.emmc_img,
+                sd_path=sd_multi,
+                boot_mode="sram",
+                boot_key=None,
+                wait_ready_s=25.0,
+            )
+            deadline = time.monotonic() + 65.0
+            banner = ""
+            while time.monotonic() < deadline:
+                banner = emu.uart.read_all(clear=False)
+                st = emu.status()
+                if "110920-FM" in banner and st.get("mmu") and st.get("ticks", 0) > 6500:
+                    break
+                time.sleep(0.3)
+            self.assertIn("110920-FM", banner)
+            time.sleep(1.5)
+
+            # Advance through first-boot wizards to Main Menu
+            deadline = time.monotonic() + 45.0
+            st_txt = ""
+            while time.monotonic() < deadline:
+                st_txt = _paced_shell(emu, "fmode status", wait_s=0.6)
+                if "home=1" in st_txt:
+                    break
+                emu.key_tap("OK", hold_ms=250)
+                time.sleep(1.8)
+            self.assertIn("home=1", st_txt)
+            self.assertIn("sd_det=1", st_txt)
+
+            # 1) Verify default MP3 decoder preference is DSP
+            mp3_def = _paced_shell(emu, "fmode mp3dec", wait_s=0.5)
+            self.assertIn("mp3dec=dsp", mp3_def)
+
+            # 2) Test Stock Settings -> Playback Menu (PrefPlay.c):
+            #    On Olympus DM-5 Main Menu, item 6 (2x UP from 0, right before item 7 = Folder Mode)
+            #    is Settings (PrefTop, stage 0x19). Inside PrefTop, item 1 (DOWN -> OK) is Play Menu (PrefPlay.c).
+            time.sleep(1.5)
+            emu.uart.read_all(clear=True)
+            emu.key_tap("UP", hold_ms=200)    # 0 -> 7 (Folder Mode)
+            time.sleep(0.5)
+            emu.key_tap("UP", hold_ms=200)    # 7 -> 6 (Settings / PrefTop)
+            time.sleep(0.6)
+            emu.key_tap("OK", hold_ms=250)    # Enter PrefTop (Settings)
+            time.sleep(1.2)
+            emu.key_tap("DOWN", hold_ms=200)  # PrefTop cursor 0 (Rec Menu) -> 1 (Play Menu)
+            time.sleep(0.6)
+            emu.key_tap("OK", hold_ms=250)    # Enter PrefPlay.c
+            time.sleep(1.2)
+            pp0 = _paced_shell(emu, "fmode prefplay", wait_s=0.5)
+            uart_pp = emu.uart.read_all(clear=True)
+            self.assertIn("active=1", pp0, f"Failed to enter PrefPlay via Home[6]->DOWN->OK: pp={pp0!r} uart={uart_pp!r}")
+            self.assertIn("count=9", pp0, f"PrefPlay should have 9 items (8 stock + MP3 Decoder): {pp0}")
+            self.assertIn("mp3dec=dsp", pp0)
+
+            # Wrap UP to index 8 ("MP3 Decoder"), verify Voice Guidance speaks & OK toggles to Rockbox
+            emu.audio_drain()
+            emu.key_tap("UP", hold_ms=200)
+            aud_pp = emu.record_audio_wav(td / "tts_prefplay_mp3dec.wav", seconds=1.6)
+            self.assertGreater(aud_pp["peak"], 1500, "PrefPlay MP3 Decoder item should speak via TTS")
+            pp_cur8 = _paced_shell(emu, "fmode prefplay", wait_s=0.5)
+            self.assertIn("cur=8", pp_cur8, f"Expected cursor on item 8: {pp_cur8}")
+
+            emu.audio_drain()
+            emu.key_tap("OK", hold_ms=250)
+            aud_pp_tog = emu.record_audio_wav(td / "tts_prefplay_toggle.wav", seconds=1.2)
+            self.assertGreater(aud_pp_tog["peak"], 1500, "Toggling MP3 Decoder in PrefPlay must speak new value")
+            pp_rb = _paced_shell(emu, "fmode prefplay", wait_s=0.5)
+            self.assertIn("mp3dec=rockbox", pp_rb, f"Expected rockbox after PrefPlay OK toggle: {pp_rb}")
+
+            # Toggle back to DSP via OK, then exit PrefPlay -> Home (F3 closes Settings directly)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.8)
+            self.assertIn("mp3dec=dsp", _paced_shell(emu, "fmode prefplay", wait_s=0.5))
+
+            emu.key_tap("F3", hold_ms=250)  # Exit Settings -> Home
+            time.sleep(1.5)
+            self.assertIn("home=1", _paced_shell(emu, "fmode status", wait_s=0.5))
+
+            # 3) Enter Folder Mode -> SD Card (D:) -> TestAudio/
+            for _ in range(8):
+                st_h = _paced_shell(emu, "fmode status", wait_s=0.4)
+                if "hcur=7" in st_h:
+                    break
+                emu.key_tap("DOWN", hold_ms=150)
+                time.sleep(0.4)
+            self.assertIn("hcur=7", _paced_shell(emu, "fmode status", wait_s=0.4))
+            emu.key_tap("OK", hold_ms=250)  # Enter Folder Mode
+            time.sleep(1.0)
+            emu.key_tap("DOWN", hold_ms=200)  # SD Card (D:)
+            time.sleep(0.6)
+            emu.key_tap("OK", hold_ms=250)  # Open D:
+            time.sleep(1.0)
+
+            # Find TestAudio in D: root
+            ui_d = _paced_shell(emu, "fmode ui", wait_s=0.8)
+            self.assertIn("TestAudio", ui_d, f"TestAudio missing from D: listing: {ui_d}")
+            m_ta = re.search(r"\[(\d+)\][*\s]+TestAudio", ui_d)
+            self.assertIsNotNone(m_ta, f"Could not parse TestAudio index from: {ui_d}")
+            ta_idx = int(m_ta.group(1))
+            for _ in range(ta_idx):
+                emu.key_tap("DOWN", hold_ms=150)
+                time.sleep(0.25)
+            emu.key_tap("OK", hold_ms=250)  # Enter D:/TestAudio
+            time.sleep(1.0)
+
+            ui_ta = _paced_shell(emu, "fmode ui", wait_s=1.0)
+            expected_files = [
+                ("01_wav_44k16.wav",    "rockbox", "WAV",        44100, 440.0),
+                ("02_wav_48k24.wav",    "rockbox", "WAV",        48000, 523.0),
+                ("03_wav_96k24.wav",    "rockbox", "WAV",        48000, 659.0),
+                ("04_wav_22k_mono.wav", "rockbox", "WAV",        44100, 587.0),
+                ("05_aiff_48k24.aiff",  "rockbox", "AIFF",       48000, 784.0),
+                ("06_flac_48k24.flac",  "rockbox", "FLAC",       48000, 494.0),
+                ("07_vorbis_44k.ogg",   "rockbox", "Ogg Vorbis", 44100, 554.0),
+                ("08_opus_48k.opus",    "rockbox", "Opus",       48000, 622.0),
+                ("09_aac_44k.m4a",      "rockbox", "AAC",        44100, 698.0),
+                ("10_alac_48k.m4a",     "rockbox", "ALAC",       48000, 740.0),
+                ("11_wavpack_48k24.wv", "rockbox", "WavPack",    48000, 830.0),
+                ("12_mp3_48k.mp3",      "dsp",     "MP3",        48000, 440.0),
+                ("13_wma_44k.wma",      "dsp",     "WMA",        44100, 523.0),
+                ("14_aac_44k.aac",      "rockbox", "AAC",        44100, 880.0),
+            ]
+            for fname, _, _, _, _ in expected_files:
+                self.assertIn(f"{fname} (AUDIO)", ui_ta, f"{fname} not detected as AUDIO in:\n{ui_ta}")
+
+            # 4) Verify every Rockbox format & DSP format plays with exact sample-rate & pitch!
+            for idx, (fname, exp_backend, exp_codec, exp_hw_sr, exp_hz) in enumerate(expected_files):
+                if idx > 0:
+                    emu.key_tap("DOWN", hold_ms=150)
+                    time.sleep(0.3)
+
+                _drain_all_audio(emu)
+                emu.uart.read_all(clear=True)
+                emu.key_tap("OK", hold_ms=250)  # Start playback
+                time.sleep(0.6)
+                uart_start = emu.uart.read_all(clear=True)
+                pi = _paced_shell(emu, "fmode playinfo", wait_s=0.5)
+                if f"backend={exp_backend}" not in pi:
+                    st_dbg = _paced_shell(emu, "fmode status", wait_s=0.4)
+                    ui_dbg = _paced_shell(emu, "fmode ui", wait_s=0.5)
+                    self.fail(f"{fname}: wrong backend in {pi} (uart={uart_start!r} st={st_dbg!r} ui={ui_dbg!r})")
+                self.assertIn(f"hw_sr={exp_hw_sr}", pi, f"{fname}: wrong hw_sr in {pi}")
+                self.assertIn("active=1", pi, f"{fname}: playback not active in {pi}")
+                if exp_backend == "rockbox":
+                    self.assertIn(f"codec={exp_codec}", pi, f"{fname}: wrong codec in {pi}")
+                    _drain_all_audio(emu)
+                    wav_out = td / f"play_{idx:02d}_{fname}.wav"
+                    emu.record_audio_wav(wav_out, seconds=0.8)
+                    meas_hz, peak, diag = _measure_tone_hz(wav_out, exp_hw_sr)
+                    self.assertGreater(peak, 2500, f"{fname}: decoded PCM too quiet (peak={peak}, diag={diag}, pi={pi})")
+                    self.assertAlmostEqual(
+                        meas_hz,
+                        exp_hz,
+                        delta=exp_hz * 0.04,
+                        msg=f"{fname}: wrong pitch (got {meas_hz:.1f} Hz vs expected {exp_hz:.1f} Hz, hw_sr={exp_hw_sr}, diag={diag}, pi={pi})",
+                    )
+
+                    # On 48k/24-bit WAV (index 1), also test Pause -> Resume!
+                    if idx == 1:
+                        emu.key_tap("OK", hold_ms=200)  # Pause
+                        time.sleep(0.5)
+                        pi_p = _paced_shell(emu, "fmode playinfo", wait_s=0.5)
+                        self.assertIn("paused=1", pi_p, f"Expected paused=1: {pi_p}")
+                        _drain_all_audio(emu)
+                        aud_p = emu.record_audio_wav(td / "play_paused.wav", seconds=0.4)
+                        self.assertLess(aud_p["peak"], 300, f"Paused playback must be silent: {aud_p}")
+
+                        emu.key_tap("OK", hold_ms=200)  # Resume
+                        time.sleep(0.4)
+                        pi_r = _paced_shell(emu, "fmode playinfo", wait_s=0.5)
+                        self.assertIn("paused=0", pi_r, f"Expected paused=0 after resume: {pi_r}")
+                        _drain_all_audio(emu)
+                        wav_r = td / "play_resumed.wav"
+                        emu.record_audio_wav(wav_r, seconds=0.6)
+                        hz_r, peak_r, diag_r = _measure_tone_hz(wav_r, exp_hw_sr)
+                        self.assertGreater(peak_r, 2500, f"Resumed playback must output audio: {diag_r}")
+                        self.assertAlmostEqual(hz_r, exp_hz, delta=exp_hz * 0.04, msg=diag_r)
+
+                # Stop playback, verify clean stop, then press F1 (List) to return to browser
+                emu.key_tap("STOP", hold_ms=250)
+                time.sleep(0.6)
+                pi_stop = _paced_shell(emu, "fmode playinfo", wait_s=0.5)
+                self.assertIn("active=0", pi_stop, f"{fname}: failed to stop cleanly: {pi_stop}")
+                emu.key_tap("F1", hold_ms=250)
+                time.sleep(0.5)
+
+            # 5) Test Folder Mode F3 Context Menu MP3 Decoder toggle (index 4) -> Rockbox!
+            #    Move cursor back up 2 entries from 14_aac (idx 13) -> 12_mp3_48k.mp3 (idx 11)
+            emu.key_tap("UP", hold_ms=150)
+            time.sleep(0.25)
+            emu.key_tap("UP", hold_ms=150)
+            time.sleep(0.35)
+
+            emu.key_tap("F3", hold_ms=250)  # Open Browse Context Menu
+            time.sleep(0.6)
+            for _ in range(4):              # 0=New, 1=Rename, 2=Delete, 3=Record, 4=MP3 Decoder
+                emu.key_tap("DOWN", hold_ms=150)
+                time.sleep(0.25)
+            emu.key_tap("OK", hold_ms=250)  # Toggle DSP -> Rockbox
+            time.sleep(0.8)
+            self.assertIn("mp3dec=rockbox", _paced_shell(emu, "fmode mp3dec", wait_s=0.5))
+            emu.key_tap("STOP", hold_ms=200)  # Close context menu back to browser
+            time.sleep(0.5)
+
+            # Play 12_mp3_48k.mp3 again -> MUST now decode via Rockbox libmad at 48 kHz & 440 Hz!
+            _drain_all_audio(emu)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.6)
+            pi_mp3_rb = _paced_shell(emu, "fmode playinfo", wait_s=0.5)
+            self.assertIn("backend=rockbox", pi_mp3_rb, f"MP3 must use Rockbox when toggled: {pi_mp3_rb}")
+            self.assertIn("codec=MP3", pi_mp3_rb)
+            self.assertIn("hw_sr=48000", pi_mp3_rb)
+            self.assertIn("active=1", pi_mp3_rb)
+            _drain_all_audio(emu)
+            wav_mp3 = td / "play_mp3_rockbox.wav"
+            emu.record_audio_wav(wav_mp3, seconds=0.8)
+            hz_mp3, peak_mp3, diag_mp3 = _measure_tone_hz(wav_mp3, 48000)
+            self.assertGreater(peak_mp3, 2500, f"Rockbox MP3 too quiet (peak={peak_mp3}, diag={diag_mp3}, pi={pi_mp3_rb})")
+            self.assertAlmostEqual(hz_mp3, 440.0, delta=440.0 * 0.04, msg=f"Rockbox MP3 wrong pitch: {hz_mp3} ({diag_mp3})")
+            emu.key_tap("STOP", hold_ms=250)
+            time.sleep(0.5)
+            emu.key_tap("F1", hold_ms=250)  # Return to browser list
+            time.sleep(0.5)
+
+            # Confirm 13_wma_44k.wma STILL uses stock DSP even when MP3 Decoder == Rockbox!
+            emu.key_tap("DOWN", hold_ms=150)
+            time.sleep(0.3)
+            emu.key_tap("OK", hold_ms=250)
+            time.sleep(0.6)
+            pi_wma = _paced_shell(emu, "fmode playinfo", wait_s=0.5)
+            self.assertIn("backend=dsp", pi_wma, f"WMA must ALWAYS stay on stock DSP: {pi_wma}")
+            emu.key_tap("STOP", hold_ms=250)
+            time.sleep(0.6)
         finally:
             emu.close(terminate=True)
 

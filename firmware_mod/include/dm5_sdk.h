@@ -11,6 +11,7 @@
 #define DM5_HOME_LIST_WIDGET      0x8001
 #define DM5_PICT_HEADER_WIDGET    0x3057
 #define DM5_PICT_LIST_WIDGET      0x8009
+#define DM5_PREF_PLAY_LIST_WIDGET 0x800E
 #define DM5_SOFTKEY_F1            0x4001
 #define DM5_SOFTKEY_F2            0x4002
 #define DM5_SOFTKEY_F3            0x4003
@@ -113,9 +114,38 @@ _Static_assert(sizeof(AudEncStartReq) == 0x168, "AudEncStartReq size mismatch");
 _Static_assert(offsetof(AudEncStartReq, filename) == 0x26, "AudEncStartReq.filename offset mismatch");
 _Static_assert(offsetof(AudEncStartReq, pathname) == 0x66, "AudEncStartReq.pathname offset mismatch");
 
+typedef struct {
+    void    *exinf;     /* +0x00 */
+    uint32_t tskatr;    /* +0x04: e.g. 0x1041 (TA_HLNG|TA_DSNAME|...) */
+    void    *task;      /* +0x08: entry function void (*)(int stacd, void *exinf) */
+    int32_t  itskpri;   /* +0x0C: initial priority */
+    int32_t  stksz;     /* +0x10: stack size in bytes */
+    int32_t  sstksz;    /* +0x14: system stack size (0) */
+    void    *stkptr;    /* +0x18: user stack pointer (0 = kernel alloc) */
+    void    *uatb;      /* +0x1C: 0 */
+    int32_t  lsid;      /* +0x20: 0 */
+    int32_t  resid;     /* +0x24: 0 */
+    char     dsname[8]; /* +0x28: 8-byte task name */
+} TkCtsk;
+
+typedef struct {
+    void    *exinf;     /* +0x00 */
+    uint32_t flgatr;    /* +0x04: 0 = TA_TFIFO */
+    uint32_t iflgptn;   /* +0x08: initial flag pattern */
+} TkCflg;
+
 /* ---- Firmware API declarations (via fw_stubs.S) ---- */
 extern void *firmware_malloc(size_t sz);
 extern void  firmware_free(void *ptr);
+extern int   tk_cre_tsk(const TkCtsk *pk_ctsk);
+extern int   tk_sta_tsk(int tskid, int stacd);
+extern int   tk_ter_tsk(int tskid);
+extern int   tk_del_tsk(int tskid);
+extern void  tk_ext_tsk(void);
+extern int   tk_cre_flg(const TkCflg *pk_cflg);
+extern int   tk_del_flg(int flgid);
+extern int   tk_set_flg(int flgid, uint32_t setptn);
+extern int   tk_clr_flg(int flgid, uint32_t clrptn);
 extern int   tk_wai_flg(int flgid, uint32_t waiptn, uint32_t wfmode, uint32_t *p_flgptn, int tmout);
 extern int   tk_rcv_mbx(int mbxid, void **ppk_msg, int tmout);
 extern int   tk_snd_mbx(int mbxid, void *pk_msg);
@@ -195,6 +225,16 @@ extern void  fw_pic_on_exit(void);
 extern void  fw_pic_on_event(int16_t *ev);
 extern int   fw_pic_on_stage_msg(int msg, int a1, int a2, int a3);
 
+extern void  fw_pref_play_on_enter(void);
+extern void  fw_pref_play_on_exit(void);
+extern void  fw_pref_play_on_event(int16_t *ev);
+extern int   fw_pref_play_on_stage_msg(int msg, int a1, int a2, int a3);
+extern int   fw_pref_play_is_enabled(int idx);
+extern int   fw_pref_play_get_guide_id(int idx);
+extern int   fw_pref_play_get_prm_strid(int idx);
+extern void  fw_geal_set_label_strid2(uint16_t widget_id, int str_id);
+extern void *fw_geal_get_layer_by_id(int layer_id);
+
 extern void  fw_pref_datetime_on_event(int16_t *ev);
 extern void  fw_pref_dt_inc(void);
 extern void  fw_pref_dt_dec(void);
@@ -221,6 +261,11 @@ extern void *firmware_wfopen(const uint16_t *path, const uint16_t *mode);
 extern int   firmware_fclose(void *fp);
 extern size_t firmware_fwrite(const void *buf, size_t sz, size_t n, void *fp);
 extern size_t firmware_fread(const void *buf, size_t sz, size_t n, void *fp);
+/* Olympus FATFS fseek whence values (verified from 0x301ec11c: 0=CUR, 1=END, 2=SET) */
+#define DM5_SEEK_CUR              0
+#define DM5_SEEK_END              1
+#define DM5_SEEK_SET              2
+
 extern int   firmware_fseek(void *fp, long off, int whence);
 extern int   fat_find_first_w(const uint16_t *pattern, uint32_t attr, FatFindCtxW *ctx);
 extern int   fat_find_next_w(FatFindCtxW *ctx);

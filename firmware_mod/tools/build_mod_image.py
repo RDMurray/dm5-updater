@@ -13,6 +13,7 @@ Slot 1 (F1 at power-on):    100% unmodified stock DM-5 v1.51 (also automatic fal
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import struct
@@ -144,7 +145,7 @@ def assemble_boot_relocator(
 
 
 def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[str, int]]:
-    """Compile firmware_mod/src/* with Clang + LLD and extract ELF + raw binary."""
+    """Compile firmware_mod/src/* + vendored Rockbox lib/rbcodec with Clang + LLD."""
     clang = shutil.which("clang")
     lld = shutil.which("ld.lld")
     objcopy = shutil.which("llvm-objcopy")
@@ -156,6 +157,22 @@ def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[st
     inc_dir = mod_dir / "include"
     src_dir = mod_dir / "src"
     ld_script = mod_dir / "linker" / "symbols.ld"
+
+    rb_root = mod_dir / "third_party" / "rockbox"
+    rb_compat = inc_dir / "rb_compat"
+    rb_lib = rb_root / "lib" / "rbcodec"
+    rb_codecs = rb_lib / "codecs"
+    rb_inc_flags = [
+        f"-I{rb_compat}",
+        f"-I{rb_lib}",
+        f"-I{rb_codecs}",
+        f"-I{rb_codecs / 'lib'}",
+        f"-I{rb_lib / 'dsp'}",
+        f"-I{rb_lib / 'metadata'}",
+        f"-I{rb_root / 'lib' / 'fixedpoint'}",
+        f"-I{rb_root / 'firmware' / 'export'}",
+        f"-I{rb_root / 'firmware' / 'include'}",
+    ]
 
     common_flags = [
         "--target=armv6k-none-eabi",
@@ -172,15 +189,155 @@ def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[st
         f"-I{inc_dir}",
     ]
 
+    rb_warn_flags = [
+        "-Wno-everything",
+        "-fno-strict-aliasing",
+        "-fcommon",
+    ]
+
     objs: List[Path] = []
+    jobs: List[Tuple[List[str], Path]] = []
+
+    def queue_compile(cmd: List[str], obj: Path) -> None:
+        jobs.append((cmd, obj))
+        objs.append(obj)
+
+    # 1. Compile our own overlay sources (strict -Wall -Wextra -Werror)
     for src in sorted(list(src_dir.glob("*.c")) + list(src_dir.glob("*.S"))):
         obj = obj_dir / (src.stem + ".o")
         cmd = [clang, *common_flags]
+        if src.name == "rb_codec_shim.c":
+            cmd += rb_inc_flags
         if src.suffix == ".c":
             cmd += ["-Wall", "-Wextra", "-Werror"]
+            if src.name == "rb_codec_shim.c":
+                cmd += ["-Wno-unused-parameter"]
         cmd += ["-c", str(src), "-o", str(obj)]
-        subprocess.run(cmd, check=True)
-        objs.append(obj)
+        queue_compile(cmd, obj)
+
+    # 2. Compile vendored Rockbox codec libraries
+    rb_obj_dir = obj_dir / "rb"
+    rb_obj_dir.mkdir(parents=True, exist_ok=True)
+
+    def compile_rb_file(src: Path, tag: str, extra_flags: List[str] | None = None, prepend_inc: List[str] | None = None) -> None:
+        safe = tag.replace("/", "_").replace("\\", "_")
+        obj = rb_obj_dir / (safe + ".o")
+        cmd = [clang, *common_flags]
+        if prepend_inc:
+            cmd += prepend_inc
+        cmd += [*rb_inc_flags, *rb_warn_flags]
+        if src.suffix == ".c":
+            cmd += ["-include", str(rb_compat / "rbcodecconfig.h")]
+        if extra_flags:
+            cmd += extra_flags
+        cmd += ["-c", str(src), "-o", str(obj)]
+        queue_compile(cmd, obj)
+
+    # Shared fixedpoint + codec support libs
+    shared_rb_files = [
+        (rb_root / "lib/fixedpoint/fixedpoint.c", "fp_fixedpoint", []),
+        (rb_codecs / "lib/ffmpeg_bitstream.c", "lib_bitstream", []),
+        (rb_codecs / "lib/fft-ffmpeg.c", "lib_fft", []),
+        (rb_codecs / "lib/mdct.c", "lib_mdct", []),
+        (rb_codecs / "lib/mdct_lookup.c", "lib_mdct_lookup", []),
+    ]
+    for path, tag, ef in shared_rb_files:
+        if path.exists():
+            compile_rb_file(path, tag, ef)
+
+    # Codec sub-libraries
+    lib_groups = [
+        ("libpcm", rb_codecs / "libpcm", []),
+        ("libffmpegFLAC", rb_codecs / "libffmpegFLAC", []),
+        ("libtremor", rb_codecs / "libtremor", [f"-I{rb_codecs / 'libtremor'}"]),
+        ("libm4a", rb_codecs / "libm4a", [f"-I{rb_codecs / 'libm4a'}"]),
+        ("libfaad", rb_codecs / "libfaad", [f"-I{rb_codecs / 'libfaad'}"]),
+        ("libalac", rb_codecs / "libalac", [f"-I{rb_codecs / 'libalac'}"]),
+        ("libmad", rb_codecs / "libmad", [f"-I{rb_codecs / 'libmad'}"]),
+        ("libwavpack", rb_codecs / "libwavpack", [f"-I{rb_codecs / 'libwavpack'}", "-include", "codeclib.h"]),
+    ]
+    for name, ldir, eflags in lib_groups:
+        for src in sorted(list(ldir.rglob("*.c")) + list(ldir.rglob("*.S"))):
+            rel = src.relative_to(ldir).as_posix()
+            # Only pass -include *.h flags to C files, not .S assembly files
+            f_flags = eflags
+            if src.suffix == ".S" and "-include" in eflags:
+                f_flags = []
+                skip = False
+                for x in eflags:
+                    if skip:
+                        skip = False
+                        continue
+                    if x == "-include":
+                        skip = True
+                        continue
+                    f_flags.append(x)
+            compile_rb_file(src, f"{name}_{rel}", f_flags)
+
+    # libopus (prepend opus_dir so libopus/config.h wins over rb_compat/config.h,
+    # and prefix ogg_* so libopus/ogg/framing.c never clashes with libtremor)
+    opus_dir = rb_codecs / "libopus"
+    opus_inc = [
+        f"-I{opus_dir}",
+        f"-I{opus_dir / 'celt'}",
+        f"-I{opus_dir / 'silk'}",
+        f"-I{opus_dir / 'silk' / 'fixed'}",
+    ]
+    opus_c_flags = [
+        "-DHAVE_CONFIG_H",
+        "-include", str(rb_compat / "opus_ogg_prefix.h"),
+    ]
+    opus_s_flags = [
+        "-DHAVE_CONFIG_H",
+    ]
+    for src in sorted(list(opus_dir.rglob("*.c")) + list(opus_dir.rglob("*.S"))):
+        rel = src.relative_to(opus_dir).as_posix()
+        compile_rb_file(
+            src,
+            f"libopus_{rel}",
+            opus_s_flags if src.suffix == ".S" else opus_c_flags,
+            prepend_inc=opus_inc,
+        )
+
+    # 3. Compile the 10 top-level Rockbox codec entrypoints with unique symbol names
+    codec_entries = [
+        ("wav", "wav.c", [], []),
+        ("aiff", "aiff.c", [], []),
+        ("flac", "flac.c", [], []),
+        ("vorbis", "vorbis.c", [f"-I{rb_codecs / 'libtremor'}"], []),
+        ("opus", "opus.c", ["-include", str(rb_compat / "opus_ogg_prefix.h")], []),
+        ("aac", "aac.c", [f"-I{rb_codecs / 'libfaad'}", f"-I{rb_codecs / 'libm4a'}"], []),
+        ("aac_bsf", "aac_bsf.c", [f"-I{rb_codecs / 'libfaad'}"], []),
+        ("alac", "alac.c", [f"-I{rb_codecs / 'libalac'}", f"-I{rb_codecs / 'libm4a'}"], []),
+        ("wavpack", "wavpack.c", [f"-I{rb_codecs / 'libwavpack'}"], []),
+        ("mpa", "mpa.c", [f"-I{rb_codecs / 'libmad'}"], []),
+    ]
+    for cname, fname, eflags, pinc in codec_entries:
+        compile_rb_file(
+            rb_codecs / fname,
+            f"codec_{cname}",
+            [
+                *eflags,
+                f"-Dcodec_main=rb_{cname}_codec_main",
+                f"-Dcodec_run=rb_{cname}_codec_run",
+            ],
+            prepend_inc=pinc,
+        )
+
+    def run_job(job: Tuple[List[str], Path]) -> Tuple[Path, int, str]:
+        cmd, obj = job
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return obj, res.returncode, res.stdout
+
+    failures: List[Tuple[Path, str]] = []
+    with ThreadPoolExecutor() as pool:
+        for obj, rc, out in pool.map(run_job, jobs):
+            if rc != 0:
+                failures.append((obj, out))
+    if failures:
+        for obj, out in failures[:12]:
+            sys.stderr.write(f"=== FAILED: {obj.name} ===\n{out}\n")
+        raise RuntimeError(f"{len(failures)} object(s) failed to compile")
 
     elf_path = build_dir / "folder_mode.elf"
     map_path = build_dir / "folder_mode.map"
@@ -198,6 +355,12 @@ def compile_overlay(mod_dir: Path, build_dir: Path) -> Tuple[Path, Path, Dict[st
         "hook_pic_on_event",
         "hook_pic_on_stage_msg",
         "hook_pref_datetime_on_event",
+        "hook_pref_play_on_enter",
+        "hook_pref_play_on_exit",
+        "hook_pref_play_on_event",
+        "hook_pref_play_on_stage_msg",
+        "hook_pref_play_redraw",
+        "hook_pref_play_get_guide_id",
         "hook_audenc_fopen",
         "hook_tts_prepare",
         "hook_tts_vocalizer_cb",
@@ -341,6 +504,36 @@ def build_mod_firmware(
             0x301a38f9,
         ),
         "Stage 0x73 PrefDateTime GealStageCallbacks @ 0x30c96940",
+    )
+
+    # 4c. Patch PrefPlay.c (Settings -> Playback Menu) to add item 8: MP3 Decoder (DSP / Rockbox)
+    apply_patch_checked(
+        sdram,
+        0x30c94120,
+        struct.pack("<7I", 0x301a22eb, 0x301a237d, 0x301a26db, 0, 0, 0, 0x301a2715),
+        struct.pack(
+            "<7I",
+            syms["hook_pref_play_on_enter"],
+            syms["hook_pref_play_on_exit"],
+            syms["hook_pref_play_on_event"],
+            0, 0, 0,
+            syms["hook_pref_play_on_stage_msg"],
+        ),
+        "PrefPlay GealStageCallbacks @ 0x30c94120",
+    )
+    apply_patch_checked(
+        sdram,
+        0x301a21c4,
+        bytes.fromhex("feb5aa4c204674f023fe0190"),
+        encode_thumb_to_arm_jump(0x301a21c4, syms["hook_pref_play_redraw"]),
+        "FUN_301a21c4 -> hook_pref_play_redraw",
+    )
+    apply_patch_checked(
+        sdram,
+        0x301a212e,
+        bytes.fromhex("10b50024034694f7f2e9"),
+        encode_thumb_to_arm_jump(0x301a212e, syms["hook_pref_play_get_guide_id"]),
+        "FUN_301a212e -> hook_pref_play_get_guide_id",
     )
 
     # 5. Hook FUN_3016f742 (AudEnc output fopen) -> hook_audenc_fopen (Unicode folder lossless recording)

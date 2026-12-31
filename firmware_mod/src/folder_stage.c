@@ -26,14 +26,19 @@ static uint16_t        g_edit_rows_w[TEXT_EDIT_MAX_ROWS][128];
 static char            g_msg_buf[160];
 
 /* Context Menu items */
-#define BROWSE_CTX_COUNT 5
-static const char *g_browse_ctx_items[BROWSE_CTX_COUNT] = {
-    "New Folder",
-    "Rename",
-    "Switch Drive",
-    "Storage Info",
-    "Cancel",
-};
+#define BROWSE_CTX_COUNT 6
+static const char *get_browse_ctx_label(int idx) {
+    switch (idx) {
+    case 0: return "New Folder";
+    case 1: return "Rename";
+    case 2: return "Switch Drive";
+    case 3: return "Storage Info";
+    case 4: return (fmode_cfg_get_mp3_decoder() == MP3_DEC_ROCKBOX)
+                       ? "MP3 Decoder: Rockbox"
+                       : "MP3 Decoder: DSP";
+    default: return "Cancel";
+    }
+}
 static const char *g_play_ctx_items[2] = {
     "File Info",
     "Cancel",
@@ -171,11 +176,11 @@ static void render_screen(void) {
     } else if (g_state == FMODE_STATE_CONTEXT_MENU) {
         set_header_ascii("Context Menu");
         int count = g_ctx_from_playback ? 2 : BROWSE_CTX_COUNT;
-        const char **items = g_ctx_from_playback ? g_play_ctx_items : g_browse_ctx_items;
         int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
         for (int r = 0; r < count; r++) {
             uint16_t tmp[48];
-            dm5_ascii_to_utf16(tmp, 48, items[r]);
+            const char *lbl = g_ctx_from_playback ? g_play_ctx_items[r] : get_browse_ctx_label(r);
+            dm5_ascii_to_utf16(tmp, 48, lbl);
             render_row(r, tmp, r == cur, 0);
         }
     } else if (g_state == FMODE_STATE_TEXT_EDIT) {
@@ -310,7 +315,7 @@ static void open_context_menu(int from_playback) {
     int count = from_playback ? 2 : BROWSE_CTX_COUNT;
     configure_list_widget(count, 0);
     render_screen();
-    fmode_tts_speak_ascii(from_playback ? g_play_ctx_items[0] : g_browse_ctx_items[0]);
+    fmode_tts_speak_ascii(from_playback ? g_play_ctx_items[0] : get_browse_ctx_label(0));
 }
 
 static void editor_on_redraw(void) {
@@ -419,10 +424,17 @@ static void open_rename_editor(int target_idx) {
     char title[48];
     if (!e->is_dir && e->audio_fmt != AUDIO_FMT_NONE) {
         size_t len = dm5_utf16_len(stem_w);
-        if (len >= 5u && stem_w[len - 4u] == '.') {
-            dm5_utf16_copy(g_rename_suffix_w, 16, stem_w + len - 4u);
-            stem_w[len - 4u] = 0;
-            char ext_a[8];
+        size_t dot = len;
+        for (size_t i = len; i > 0; i--) {
+            if (stem_w[i - 1] == '.') {
+                dot = i - 1;
+                break;
+            }
+        }
+        if (dot > 0 && dot < len && (len - dot) < 15u) {
+            dm5_utf16_copy(g_rename_suffix_w, 16, stem_w + dot);
+            stem_w[dot] = 0;
+            char ext_a[16];
             dm5_utf16_to_ascii(ext_a, sizeof(ext_a), g_rename_suffix_w);
             update_snprintf(title, sizeof(title), "Rename (%s)", ext_a);
         } else {
@@ -593,7 +605,6 @@ static void handle_browse_key(uint16_t key, int16_t *ev) {
 
 static void handle_context_menu_key(uint16_t key, int16_t *ev) {
     int count = g_ctx_from_playback ? 2 : BROWSE_CTX_COUNT;
-    const char **items = g_ctx_from_playback ? g_play_ctx_items : g_browse_ctx_items;
 
     switch (key) {
     case DM5_KEY_UP:
@@ -603,7 +614,8 @@ static void handle_context_menu_key(uint16_t key, int16_t *ev) {
         render_screen();
         if (key == DM5_KEY_UP) {
             if (fw_is_voice_guide_on()) {
-                fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+                int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+                fmode_tts_speak_ascii(g_ctx_from_playback ? g_play_ctx_items[cur] : get_browse_ctx_label(cur));
             } else {
                 fw_geal_beep(1);
             }
@@ -617,7 +629,8 @@ static void handle_context_menu_key(uint16_t key, int16_t *ev) {
         render_screen();
         if (key == DM5_KEY_DOWN) {
             if (fw_is_voice_guide_on()) {
-                fmode_tts_speak_ascii(items[fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET)]);
+                int cur = fw_geal_list_get_cursor(DM5_PICT_LIST_WIDGET);
+                fmode_tts_speak_ascii(g_ctx_from_playback ? g_play_ctx_items[cur] : get_browse_ctx_label(cur));
             } else {
                 fw_geal_beep(8);
             }
@@ -635,7 +648,12 @@ static void handle_context_menu_key(uint16_t key, int16_t *ev) {
             configure_list_widget(3, 0);
             render_screen();
             if (sel == 0) {
-                fmode_tts_speak_utf16(g_active_file_name_w);
+                fmode_play_format_speech(g_msg_buf, sizeof(g_msg_buf));
+                if (g_msg_buf[0]) {
+                    fmode_tts_speak_ascii(g_msg_buf);
+                } else {
+                    fmode_tts_speak_utf16(g_active_file_name_w);
+                }
             }
             return;
         }
@@ -655,6 +673,16 @@ static void handle_context_menu_key(uint16_t key, int16_t *ev) {
             fs_browser_format_storage_info(g_msg_buf, sizeof(g_msg_buf));
             enter_browse_state(g_browse_cursor, 0);
             fmode_tts_speak_ascii(g_msg_buf);
+        } else if (sel == 4) {
+            /* Toggle MP3 Decoder (DSP <-> Rockbox) */
+            Mp3DecoderPref next = (fmode_cfg_get_mp3_decoder() == MP3_DEC_ROCKBOX)
+                                      ? MP3_DEC_DSP
+                                      : MP3_DEC_ROCKBOX;
+            fmode_cfg_set_mp3_decoder(next);
+            render_screen();
+            fmode_tts_speak_ascii(next == MP3_DEC_ROCKBOX
+                                      ? "MP3 Decoder, Rockbox"
+                                      : "MP3 Decoder, DSP");
         } else {
             /* Cancel */
             enter_browse_state(g_browse_cursor, 0);

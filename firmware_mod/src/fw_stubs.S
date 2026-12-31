@@ -33,6 +33,15 @@
 /* ---- Kernel / Memory / Shell / Logging ---- */
 FW_ARM_FN   firmware_malloc,          0x3012e588
 FW_ARM_FN   firmware_free,            0x3012e5d4
+FW_ARM_FN   tk_cre_tsk,               0x3012e5e8
+FW_ARM_FN   tk_sta_tsk,               0x3012e610
+FW_ARM_FN   tk_ter_tsk,               0x30141740
+FW_ARM_FN   tk_del_tsk,               0x30141768
+FW_ARM_FN   tk_ext_tsk,               0x303288fc
+FW_ARM_FN   tk_cre_flg,               0x301417c0
+FW_ARM_FN   tk_del_flg,               0x301420b8
+FW_ARM_FN   tk_set_flg,               0x3013996c
+FW_ARM_FN   tk_clr_flg,               0x3032175c
 FW_ARM_FN   tk_wai_flg,               0x3013991c
 FW_ARM_FN   tk_rcv_mbx,               0x3014164c
 FW_ARM_FN   tk_snd_mbx,               0x301416bc
@@ -115,6 +124,17 @@ FW_THUMB_FN fw_pic_on_enter,          0x301ac5be
 FW_THUMB_FN fw_pic_on_exit,           0x301ac644
 FW_THUMB_FN fw_pic_on_event,          0x301acc12
 FW_THUMB_FN fw_pic_on_stage_msg,      0x301acc4a
+
+/* ---- Stock PrefPlay.c (Playback Settings Screen, Table @ 0x30c94120) ---- */
+FW_THUMB_FN fw_pref_play_on_enter,    0x301a22ea
+FW_THUMB_FN fw_pref_play_on_exit,     0x301a237c
+FW_THUMB_FN fw_pref_play_on_event,    0x301a26da
+FW_THUMB_FN fw_pref_play_on_stage_msg,0x301a2714
+FW_THUMB_FN fw_pref_play_is_enabled,  0x301a217a
+FW_THUMB_FN fw_pref_play_get_guide_id,0x301a212e
+FW_THUMB_FN fw_pref_play_get_prm_strid,0x301a20d0
+FW_THUMB_FN fw_geal_set_label_strid2, 0x30215bf8
+FW_THUMB_FN fw_geal_get_layer_by_id,  0x3021279a
 
 /* ---- Stock PrefDateTime.c (Clock Setting Screen, Stage 0x73) ---- */
 FW_THUMB_FN fw_pref_datetime_on_event,0x301a38c0

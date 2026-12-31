@@ -13,7 +13,18 @@ typedef enum {
     AUDIO_FMT_WAV  = 1,
     AUDIO_FMT_MP3  = 2,
     AUDIO_FMT_WMA  = 3,
+    AUDIO_FMT_FLAC = 4,
+    AUDIO_FMT_OGG  = 5,
+    AUDIO_FMT_OPUS = 6,
+    AUDIO_FMT_M4A  = 7, /* .m4a / .mp4 / .aac */
+    AUDIO_FMT_AIFF = 8, /* .aif / .aiff */
+    AUDIO_FMT_WV   = 9, /* .wv (WavPack) */
 } AudioFmt;
+
+typedef enum {
+    MP3_DEC_DSP     = 0, /* Stock SPXK701 DSP (default) */
+    MP3_DEC_ROCKBOX = 1, /* Rockbox libmad software decoder */
+} Mp3DecoderPref;
 
 typedef enum {
     FMODE_STATE_BROWSE         = 0,
@@ -51,12 +62,18 @@ void fmode_tts_mark_enqueue(void);
 void fmode_tts_set_speed_override(uint32_t pct);
 void fmode_tts_format_stats(char *out, size_t out_sz);
 
-/* ---- home_hook.c & clock_hook.c ---- */
+/* ---- home_hook.c, clock_hook.c & pref_play_hook.c ---- */
 int  home_folder_idx(void);
 void home_launch_folder_mode(void);
 void fmode_clock_format_state(char *out, size_t out_sz);
+void fmode_pref_play_format_state(char *out, size_t out_sz);
 
-/* ---- fs_browser.c ---- */
+/* ---- fs_browser.c & persistent config ---- */
+void fmode_cfg_load(void);
+void fmode_cfg_save(void);
+Mp3DecoderPref fmode_cfg_get_mp3_decoder(void);
+void fmode_cfg_set_mp3_decoder(Mp3DecoderPref pref);
+AudioFmt fs_detect_audio_fmt(const uint16_t *name_w);
 int  fs_is_sd_mounted(void);
 int  fs_is_emmc_mounted(void);
 void fs_browser_init(void);
@@ -133,6 +150,8 @@ uint32_t fmode_play_elapsed_sec(void);
 int  fmode_play_get_volume(void);
 void fmode_play_set_volume(int vol);
 void fmode_play_flush_volume(void);
+void fmode_play_format_info(char *out, size_t out_sz);
+void fmode_play_format_speech(char *out, size_t out_sz);
 
 /* ---- audio_recorder.c (Milestone 5) ---- */
 int  fmode_rec_start(const uint16_t *dir_w, const char *dir_83, char drive_letter, char *err_msg, size_t err_sz);

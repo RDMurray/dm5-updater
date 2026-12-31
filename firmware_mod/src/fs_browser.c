@@ -16,16 +16,27 @@ static uint8_t     g_stat_buf[128];
 
 /* Isolated config file on C:/System/dm5mod.cfg (never touches stock T2020_def_prm.dat) */
 #define DM5MOD_CFG_MAGIC   0x4D354D44u /* "DM5M" */
-#define DM5MOD_CFG_VERSION 1u
+#define DM5MOD_CFG_VERSION 2u
 
 typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t checksum;
     uint16_t last_dir_w[FMODE_MAX_PATH];
+} Dm5ModConfigV1;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t checksum;
+    uint16_t last_dir_w[FMODE_MAX_PATH];
+    uint8_t  mp3_decoder; /* Mp3DecoderPref: 0=DSP, 1=Rockbox */
+    uint8_t  reserved[15];
 } Dm5ModConfig;
 
-static Dm5ModConfig g_cfg_buf;
+static Dm5ModConfig   g_cfg_buf;
+static int            g_cfg_loaded = 0;
+static Mp3DecoderPref g_mp3_decoder_pref = MP3_DEC_DSP;
 
 int fs_is_sd_mounted(void) {
     uint32_t mask = *DM5_MOUNT_VOL_MASK_ADDR;
@@ -61,28 +72,136 @@ static int is_protected_name_w(const uint16_t *name_w, int depth) {
     return 0;
 }
 
-static AudioFmt detect_audio_fmt(const uint16_t *name_w) {
+AudioFmt fs_detect_audio_fmt(const uint16_t *name_w) {
+    if (!name_w) return AUDIO_FMT_NONE;
     size_t len = dm5_utf16_len(name_w);
-    if (len < 5) return AUDIO_FMT_NONE;
-    if (name_w[len - 4] != '.') return AUDIO_FMT_NONE;
-    char ext[4];
-    for (int i = 0; i < 3; i++) {
-        uint16_t c = name_w[len - 3 + i];
+    if (len < 4) return AUDIO_FMT_NONE;
+
+    size_t dot = len;
+    for (size_t i = len; i > 0; i--) {
+        if (name_w[i - 1] == '.') {
+            dot = i - 1;
+            break;
+        }
+    }
+    if (dot == 0 || dot == len || (len - dot - 1) < 2 || (len - dot - 1) > 5) {
+        return AUDIO_FMT_NONE;
+    }
+
+    char ext[8];
+    size_t elen = len - dot - 1;
+    for (size_t i = 0; i < elen; i++) {
+        uint16_t c = name_w[dot + 1 + i];
         ext[i] = (c < 128) ? (char)c : '?';
     }
-    ext[3] = '\0';
-    if (dm5_strcasecmp(ext, "wav") == 0) return AUDIO_FMT_WAV;
-    if (dm5_strcasecmp(ext, "mp3") == 0) return AUDIO_FMT_MP3;
-    if (dm5_strcasecmp(ext, "wma") == 0) return AUDIO_FMT_WMA;
+    ext[elen] = '\0';
+
+    if (dm5_strcasecmp(ext, "wav") == 0)  return AUDIO_FMT_WAV;
+    if (dm5_strcasecmp(ext, "mp3") == 0)  return AUDIO_FMT_MP3;
+    if (dm5_strcasecmp(ext, "wma") == 0)  return AUDIO_FMT_WMA;
+    if (dm5_strcasecmp(ext, "flac") == 0) return AUDIO_FMT_FLAC;
+    if (dm5_strcasecmp(ext, "fla") == 0)  return AUDIO_FMT_FLAC;
+    if (dm5_strcasecmp(ext, "ogg") == 0)  return AUDIO_FMT_OGG;
+    if (dm5_strcasecmp(ext, "oga") == 0)  return AUDIO_FMT_OGG;
+    if (dm5_strcasecmp(ext, "opus") == 0) return AUDIO_FMT_OPUS;
+    if (dm5_strcasecmp(ext, "m4a") == 0)  return AUDIO_FMT_M4A;
+    if (dm5_strcasecmp(ext, "mp4") == 0)  return AUDIO_FMT_M4A;
+    if (dm5_strcasecmp(ext, "aac") == 0)  return AUDIO_FMT_M4A;
+    if (dm5_strcasecmp(ext, "aif") == 0)  return AUDIO_FMT_AIFF;
+    if (dm5_strcasecmp(ext, "aiff") == 0) return AUDIO_FMT_AIFF;
+    if (dm5_strcasecmp(ext, "wv") == 0)   return AUDIO_FMT_WV;
     return AUDIO_FMT_NONE;
 }
 
-static uint32_t cfg_checksum(const Dm5ModConfig *cfg) {
+static uint32_t cfg_checksum_v1(const Dm5ModConfigV1 *cfg) {
     uint32_t sum = cfg->magic ^ cfg->version;
     for (size_t i = 0; i < FMODE_MAX_PATH; i++) {
         sum = (sum * 33u) + cfg->last_dir_w[i];
     }
     return sum;
+}
+
+static uint32_t cfg_checksum_v2(const Dm5ModConfig *cfg) {
+    uint32_t sum = cfg->magic ^ cfg->version;
+    for (size_t i = 0; i < FMODE_MAX_PATH; i++) {
+        sum = (sum * 33u) + cfg->last_dir_w[i];
+    }
+    sum = (sum * 33u) + (uint32_t)cfg->mp3_decoder;
+    for (size_t i = 0; i < sizeof(cfg->reserved); i++) {
+        sum = (sum * 33u) + (uint32_t)cfg->reserved[i];
+    }
+    return sum;
+}
+
+void fmode_cfg_load(void) {
+    if (g_cfg_loaded) return;
+    g_cfg_loaded = 1;
+    dm5_memset(&g_cfg_buf, 0, sizeof(g_cfg_buf));
+    g_mp3_decoder_pref = MP3_DEC_DSP;
+
+    dm5_ascii_to_utf16(g_tmp_path_w, FMODE_MAX_PATH, "C:\\System\\dm5mod.cfg");
+    static const uint16_t mode_rb[] = { 'r', 'b', 0 };
+    void *fp = firmware_wfopen(g_tmp_path_w, mode_rb);
+    if (!fp) return;
+
+    size_t n = firmware_fread(&g_cfg_buf, 1, sizeof(g_cfg_buf), fp);
+    firmware_fclose(fp);
+
+    if (n == sizeof(Dm5ModConfig) &&
+        g_cfg_buf.magic == DM5MOD_CFG_MAGIC &&
+        g_cfg_buf.version == DM5MOD_CFG_VERSION &&
+        g_cfg_buf.checksum == cfg_checksum_v2(&g_cfg_buf)) {
+        g_mp3_decoder_pref = (g_cfg_buf.mp3_decoder == MP3_DEC_ROCKBOX)
+                                 ? MP3_DEC_ROCKBOX
+                                 : MP3_DEC_DSP;
+        return;
+    }
+
+    if (n >= sizeof(Dm5ModConfigV1) &&
+        g_cfg_buf.magic == DM5MOD_CFG_MAGIC &&
+        g_cfg_buf.version == 1u) {
+        Dm5ModConfigV1 v1;
+        dm5_memcpy(&v1, &g_cfg_buf, sizeof(v1));
+        if (v1.checksum == cfg_checksum_v1(&v1)) {
+            g_cfg_buf.version = DM5MOD_CFG_VERSION;
+            g_cfg_buf.mp3_decoder = (uint8_t)MP3_DEC_DSP;
+            dm5_memset(g_cfg_buf.reserved, 0, sizeof(g_cfg_buf.reserved));
+            g_cfg_buf.checksum = cfg_checksum_v2(&g_cfg_buf);
+            return;
+        }
+    }
+
+    dm5_memset(&g_cfg_buf, 0, sizeof(g_cfg_buf));
+}
+
+void fmode_cfg_save(void) {
+    g_cfg_buf.magic = DM5MOD_CFG_MAGIC;
+    g_cfg_buf.version = DM5MOD_CFG_VERSION;
+    if (g_depth > 0 && is_safe_user_path_w(g_cur_dir_w)) {
+        dm5_utf16_copy(g_cfg_buf.last_dir_w, FMODE_MAX_PATH, g_cur_dir_w);
+    }
+    g_cfg_buf.mp3_decoder = (uint8_t)g_mp3_decoder_pref;
+    dm5_memset(g_cfg_buf.reserved, 0, sizeof(g_cfg_buf.reserved));
+    g_cfg_buf.checksum = cfg_checksum_v2(&g_cfg_buf);
+
+    dm5_ascii_to_utf16(g_tmp_path_w, FMODE_MAX_PATH, "C:\\System\\dm5mod.cfg");
+    static const uint16_t mode_wb[] = { 'w', 'b', 0 };
+    void *fp = firmware_wfopen(g_tmp_path_w, mode_wb);
+    if (fp) {
+        firmware_fwrite(&g_cfg_buf, 1, sizeof(g_cfg_buf), fp);
+        firmware_fclose(fp);
+    }
+}
+
+Mp3DecoderPref fmode_cfg_get_mp3_decoder(void) {
+    fmode_cfg_load();
+    return g_mp3_decoder_pref;
+}
+
+void fmode_cfg_set_mp3_decoder(Mp3DecoderPref pref) {
+    fmode_cfg_load();
+    g_mp3_decoder_pref = (pref == MP3_DEC_ROCKBOX) ? MP3_DEC_ROCKBOX : MP3_DEC_DSP;
+    fmode_cfg_save();
 }
 
 static void populate_drive_picker(void) {
@@ -176,7 +295,7 @@ int fs_browser_refresh(void) {
 
         AudioFmt afmt = AUDIO_FMT_NONE;
         if (!skip && !is_dir) {
-            afmt = detect_audio_fmt(src_name);
+            afmt = fs_detect_audio_fmt(src_name);
             if (afmt == AUDIO_FMT_NONE) {
                 skip = 1;
             }
@@ -201,39 +320,31 @@ int fs_browser_refresh(void) {
 }
 
 void fs_browser_init(void) {
-    /* Try restoring last folder from C:\System\dm5mod.cfg if valid and mounted */
-    dm5_ascii_to_utf16(g_tmp_path_w, FMODE_MAX_PATH, "C:\\System\\dm5mod.cfg");
-    static const uint16_t mode_rb[] = { 'r', 'b', 0 };
-    void *fp = firmware_wfopen(g_tmp_path_w, mode_rb);
-    if (fp) {
-        size_t n = firmware_fread(&g_cfg_buf, 1, sizeof(g_cfg_buf), fp);
-        firmware_fclose(fp);
-        if (n == sizeof(g_cfg_buf) &&
-            g_cfg_buf.magic == DM5MOD_CFG_MAGIC &&
-            g_cfg_buf.version == DM5MOD_CFG_VERSION &&
-            g_cfg_buf.checksum == cfg_checksum(&g_cfg_buf) &&
-            is_safe_user_path_w(g_cfg_buf.last_dir_w)) {
-            char drv = (char)g_cfg_buf.last_dir_w[0];
-            if (drv >= 'a' && drv <= 'z') drv = (char)(drv - 'a' + 'A');
-            if ((drv == 'C' && fs_is_emmc_mounted()) || (drv == 'D' && fs_is_sd_mounted())) {
-                /* Verify directory still exists (for non-root paths) */
-                dm5_utf16_copy(g_tmp_path_w, FMODE_MAX_PATH, g_cfg_buf.last_dir_w);
-                dm5_path_slashes_to_backslashes(g_tmp_path_w);
-                size_t l = dm5_utf16_len(g_tmp_path_w);
-                int ok = (l <= 3) || (fat_stat_w(g_tmp_path_w, g_stat_buf) == 0);
-                if (ok) {
-                    dm5_utf16_copy(g_cur_dir_w, FMODE_MAX_PATH, g_cfg_buf.last_dir_w);
-                    dm5_utf16_to_ascii(g_cur_dir_83, FMODE_MAX_PATH, g_cur_dir_w);
-                    g_drive_letter = drv;
-                    /* Compute depth from slash count */
-                    g_depth = 1;
-                    for (size_t i = 3; g_cur_dir_w[i]; i++) {
-                        if (g_cur_dir_w[i] == '/' || g_cur_dir_w[i] == '\\') g_depth++;
-                    }
-                    if (g_depth >= FMODE_MAX_DEPTH) g_depth = FMODE_MAX_DEPTH - 1;
-                    fs_browser_refresh();
-                    return;
+    /* Load persistent config (last_dir_w + mp3_decoder) from C:\System\dm5mod.cfg */
+    fmode_cfg_load();
+    if (g_cfg_buf.magic == DM5MOD_CFG_MAGIC &&
+        g_cfg_buf.version == DM5MOD_CFG_VERSION &&
+        is_safe_user_path_w(g_cfg_buf.last_dir_w)) {
+        char drv = (char)g_cfg_buf.last_dir_w[0];
+        if (drv >= 'a' && drv <= 'z') drv = (char)(drv - 'a' + 'A');
+        if ((drv == 'C' && fs_is_emmc_mounted()) || (drv == 'D' && fs_is_sd_mounted())) {
+            /* Verify directory still exists (for non-root paths) */
+            dm5_utf16_copy(g_tmp_path_w, FMODE_MAX_PATH, g_cfg_buf.last_dir_w);
+            dm5_path_slashes_to_backslashes(g_tmp_path_w);
+            size_t l = dm5_utf16_len(g_tmp_path_w);
+            int ok = (l <= 3) || (fat_stat_w(g_tmp_path_w, g_stat_buf) == 0);
+            if (ok) {
+                dm5_utf16_copy(g_cur_dir_w, FMODE_MAX_PATH, g_cfg_buf.last_dir_w);
+                dm5_utf16_to_ascii(g_cur_dir_83, FMODE_MAX_PATH, g_cur_dir_w);
+                g_drive_letter = drv;
+                /* Compute depth from slash count */
+                g_depth = 1;
+                for (size_t i = 3; g_cur_dir_w[i]; i++) {
+                    if (g_cur_dir_w[i] == '/' || g_cur_dir_w[i] == '\\') g_depth++;
                 }
+                if (g_depth >= FMODE_MAX_DEPTH) g_depth = FMODE_MAX_DEPTH - 1;
+                fs_browser_refresh();
+                return;
             }
         }
     }
@@ -241,20 +352,7 @@ void fs_browser_init(void) {
 }
 
 void fs_browser_save_config(void) {
-    if (g_depth == 0 || !is_safe_user_path_w(g_cur_dir_w)) return;
-    dm5_memset(&g_cfg_buf, 0, sizeof(g_cfg_buf));
-    g_cfg_buf.magic = DM5MOD_CFG_MAGIC;
-    g_cfg_buf.version = DM5MOD_CFG_VERSION;
-    dm5_utf16_copy(g_cfg_buf.last_dir_w, FMODE_MAX_PATH, g_cur_dir_w);
-    g_cfg_buf.checksum = cfg_checksum(&g_cfg_buf);
-
-    dm5_ascii_to_utf16(g_tmp_path_w, FMODE_MAX_PATH, "C:\\System\\dm5mod.cfg");
-    static const uint16_t mode_wb[] = { 'w', 'b', 0 };
-    void *fp = firmware_wfopen(g_tmp_path_w, mode_wb);
-    if (fp) {
-        firmware_fwrite(&g_cfg_buf, 1, sizeof(g_cfg_buf), fp);
-        firmware_fclose(fp);
-    }
+    fmode_cfg_save();
 }
 
 int fs_browser_depth(void) { return g_depth; }

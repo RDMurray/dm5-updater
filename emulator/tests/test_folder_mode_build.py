@@ -79,7 +79,20 @@ class TestFolderModeBuild(unittest.TestCase):
                 "hook_home_on_event",
                 "hook_pic_on_enter",
                 "hook_pic_on_event",
+                "hook_pref_play_on_enter",
+                "hook_pref_play_on_event",
+                "hook_pref_play_redraw",
+                "hook_pref_play_get_guide_id",
                 "hook_audenc_fopen",
+                "rb_player_start",
+                "rb_wav_codec_run",
+                "rb_flac_codec_run",
+                "rb_vorbis_codec_run",
+                "rb_opus_codec_run",
+                "rb_aac_codec_run",
+                "rb_alac_codec_run",
+                "rb_wavpack_codec_run",
+                "rb_mpa_codec_run",
             ]:
                 self.assertIn(sym_name, syms)
                 addr = syms[sym_name]

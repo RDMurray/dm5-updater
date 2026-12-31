@@ -201,6 +201,29 @@ static int fmode_shell_handler(int argc, char **argv) {
         dm5_log_line(g_shell_line);
         return 1;
     }
+    if (dm5_strcmp(argv[1], "prefplay") == 0) {
+        fmode_pref_play_format_state(g_shell_line, sizeof(g_shell_line));
+        dm5_log_line(g_shell_line);
+        return 1;
+    }
+    if (dm5_strcmp(argv[1], "mp3dec") == 0) {
+        if (argc >= 3) {
+            if (dm5_strcasecmp(argv[2], "rockbox") == 0) {
+                fmode_cfg_set_mp3_decoder(MP3_DEC_ROCKBOX);
+            } else if (dm5_strcasecmp(argv[2], "dsp") == 0) {
+                fmode_cfg_set_mp3_decoder(MP3_DEC_DSP);
+            }
+        }
+        update_snprintf(g_shell_line, sizeof(g_shell_line), "mp3dec=%s",
+                        (fmode_cfg_get_mp3_decoder() == MP3_DEC_ROCKBOX) ? "rockbox" : "dsp");
+        dm5_log_line(g_shell_line);
+        return 1;
+    }
+    if (dm5_strcmp(argv[1], "playinfo") == 0) {
+        fmode_play_format_info(g_shell_line, sizeof(g_shell_line));
+        dm5_log_line(g_shell_line);
+        return 1;
+    }
     if (dm5_strcmp(argv[1], "stop") == 0) {
         fmode_force_stop_media();
         dm5_log_line("fmode stop -> 0");

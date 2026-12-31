@@ -96,6 +96,18 @@ class ThreadXOSETETest(unittest.TestCase):
             keys_out = send_cmd(emu.uart, "keys", "REC", timeout=5.0)
             emu.key_event("REC", False)
             self.assertIn("REC", keys_out)
+
+            # Verify DM-5 GIO 4 headphone (active-high) and GIO 6 extmic (active-low)
+            self.assertIn("hp=OUT", keys_out)
+            self.assertIn("mic=OUT", keys_out)
+            emu.set_switch("headphone", True)
+            emu.set_switch("extmic", True)
+            time.sleep(0.05)
+            jacks_in = send_cmd(emu.uart, "keys", "hp=IN", timeout=5.0)
+            self.assertIn("hp=IN", jacks_in)
+            self.assertIn("mic=IN", jacks_in)
+            emu.set_switch("headphone", False)
+            emu.set_switch("extmic", False)
         finally:
             emu.close(terminate=True)
 
@@ -114,6 +126,13 @@ class ThreadXOSETETest(unittest.TestCase):
             self.assertEqual((w, h), (176, 220))
             self.assertTrue(meta.get("enabled"))
             self.assertGreater(len(set(rgba[i:i+4] for i in range(0, len(rgba), 400))), 2)
+
+            # Verify LS-100 retains GIO 4 as HOLD switch
+            emu.set_switch("hold", True)
+            time.sleep(0.05)
+            hold_out = send_cmd(emu.uart, "keys", "hold=ON", timeout=5.0)
+            self.assertIn("hold=ON", hold_out)
+            emu.set_switch("hold", False)
         finally:
             emu.close(terminate=True)
 

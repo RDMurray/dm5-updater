@@ -93,10 +93,13 @@ void cmd_info() {
     auto usb = usb_svc::stats();
     uint16_t batt = 0;
     int brc = bd->battery_adc(&batt);
+    const char *hold_str = bd->hold_active ? (bd->hold_active() ? "ON" : "OFF") : "N/A";
+    const char *hp_str   = bd->headphone_inserted ? (bd->headphone_inserted() ? "IN" : "OUT") : "N/A";
+    const char *mic_str  = bd->extmic_inserted ? (bd->extmic_inserted() ? "IN" : "OUT") : "N/A";
     console::printf(
         "Board:   %s (%s)\r\n"
         "LCD:     %ux%u RGB565\r\n"
-        "Keypad:  %ux%u, HOLD=%s\r\n"
+        "Keypad:  %ux%u, HOLD=%s HP=%s MIC=%s\r\n"
         "Battery: %u (rc=%d), SD=%s\r\n"
         "CPU:     ARM1176JZF-S (MMU=%u D$=%u I$=%u V=%u VFP=%u)\r\n"
         "Uptime:  %llu.%03llu s\r\n"
@@ -104,7 +107,7 @@ void cmd_info() {
         "USB:     vbus=%u mounted=%u dtr=%u speed=%s\r\n",
         bd->name, bd->slug,
         bd->lcd_width, bd->lcd_height,
-        bd->key_rows, bd->key_cols, bd->hold_active() ? "ON" : "OFF",
+        bd->key_rows, bd->key_cols, hold_str, hp_str, mic_str,
         static_cast<unsigned>(batt), brc, bd->sd_card_present() ? "IN" : "OUT",
         (sctlr & 1U) ? 1U : 0U,
         (sctlr & 4U) ? 1U : 0U,
@@ -232,7 +235,11 @@ void cmd_usb(int argc, char *argv[]) {
 void cmd_keys() {
     const board_ops_t *bd = board_get();
     uint32_t mask = bd->keypad_scan();
-    console::printf("mask=0x%08x hold=%s pressed:", static_cast<unsigned>(mask), bd->hold_active() ? "ON" : "OFF");
+    const char *hold_str = bd->hold_active ? (bd->hold_active() ? "ON" : "OFF") : "N/A";
+    const char *hp_str   = bd->headphone_inserted ? (bd->headphone_inserted() ? "IN" : "OUT") : "N/A";
+    const char *mic_str  = bd->extmic_inserted ? (bd->extmic_inserted() ? "IN" : "OUT") : "N/A";
+    console::printf("mask=0x%08x hold=%s hp=%s mic=%s pressed:",
+                    static_cast<unsigned>(mask), hold_str, hp_str, mic_str);
     bool any = false;
     for (uint8_t i = 0; i < static_cast<uint8_t>(bd->key_rows * bd->key_cols); ++i) {
         if (mask & (1U << i)) {

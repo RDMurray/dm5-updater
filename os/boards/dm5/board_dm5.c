@@ -46,10 +46,14 @@ static void dm5_init(void) {
         chg_set_pull(k_cols[c], 0x5U);
         gio_set_output(k_cols[c], false);
     }
-    /* HOLD switch on GIO 4 (active-low) */
+    /* Headphone jack detect on GIO 4 (active-high) and ext mic on GIO 6 (active-low).
+     * Verified in DM-5 v1.51 FUN_3002ee9c (REPORT-DM5-HP). HOLD is on SBPRC, not GIO 4. */
     chg_set_pinsel(4U, 0U);
-    chg_set_pull(4U, 0x5U);
+    chg_set_pull(4U, 0x4U);
     gio_set_output(4U, false);
+    chg_set_pinsel(6U, 0U);
+    chg_set_pull(6U, 0x5U);
+    gio_set_output(6U, false);
 
     /* REC (GIO 14) and PLAY (GIO 15) LEDs */
     chg_set_pinsel(14U, 0U);
@@ -82,8 +86,12 @@ static const char *dm5_key_name(uint8_t bit) {
     return (bit < 12U) ? k_names[bit] : "?";
 }
 
-static bool dm5_hold_active(void) {
-    return !gio_read(4U);
+static bool dm5_headphone_inserted(void) {
+    return gio_read(4U);
+}
+
+static bool dm5_extmic_inserted(void) {
+    return !gio_read(6U);
 }
 
 static void dm5_led_set(uint8_t led_id, bool on) {
@@ -152,8 +160,10 @@ static const board_ops_t k_dm5_board = {
     .init            = dm5_init,
     .keypad_scan     = dm5_keypad_scan,
     .key_name        = dm5_key_name,
-    .hold_active     = dm5_hold_active,
-    .led_set         = dm5_led_set,
+    .hold_active        = NULL,
+    .headphone_inserted = dm5_headphone_inserted,
+    .extmic_inserted    = dm5_extmic_inserted,
+    .led_set            = dm5_led_set,
     .backlight_set   = dm5_backlight_set,
     .sbprc_read      = dm5_sbprc_read,
     .sbprc_write     = dm5_sbprc_write,
